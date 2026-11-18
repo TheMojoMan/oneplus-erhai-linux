@@ -13,6 +13,7 @@
 #include "iris_instance.h"
 #include "iris_vdec.h"
 #include "iris_venc.h"
+#include "iris_surface_fence.h"
 #include "iris_vb2.h"
 #include "iris_vpu_buffer.h"
 #include "iris_platform_common.h"
@@ -308,6 +309,7 @@ static void iris_check_num_queued_internal_buffers(struct iris_inst *inst, u32 p
 int iris_close(struct file *filp)
 {
 	struct iris_inst *inst = iris_get_inst(filp);
+	bool last;
 
 	v4l2_ctrl_handler_free(&inst->ctrl_handler);
 	v4l2_m2m_ctx_release(inst->m2m_ctx);
@@ -322,6 +324,18 @@ int iris_close(struct file *filp)
 	iris_check_num_queued_internal_buffers(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	iris_remove_session(inst);
 	mutex_unlock(&inst->lock);
+
+	/*
+	 * Last file closed: nothing will signal the picture fences we still
+	 * hold, and an unsignalled dma-buf fence would block any importer that
+	 * is waiting on the buffer forever.  Release them all.
+	 */
+	mutex_lock(&inst->core->lock);
+	last = list_empty(&inst->core->instances);
+	mutex_unlock(&inst->core->lock);
+	if (last)
+		iris_surface_fence_signal_all(inst->core);
+
 	iris_inst_put(inst);
 
 	return 0;
@@ -658,11 +672,28 @@ unlock:
 	return ret;
 }
 
+/*
+ * VIDIOC_IRIS_SURFACE_FENCE is private to the erhai VA-API driver: it attaches
+ * a dma-buf reservation fence to a decoded picture's buffer (ATTACH) and
+ * signals it when the write is done (SIGNAL).  Everything else goes through
+ * the regular v4l2 ioctl handler.
+ */
+static long iris_v4l2_ioctl(struct file *filp, unsigned int cmd,
+			    unsigned long arg)
+{
+	struct iris_core *core = video_drvdata(filp);
+
+	if (cmd == VIDIOC_IRIS_SURFACE_FENCE)
+		return iris_surface_fence_ioctl(core, cmd, arg);
+
+	return video_ioctl2(filp, cmd, arg);
+}
+
 static const struct v4l2_file_operations iris_v4l2_file_ops = {
 	.owner                          = THIS_MODULE,
 	.open                           = iris_open,
 	.release                        = iris_close,
-	.unlocked_ioctl                 = video_ioctl2,
+	.unlocked_ioctl                 = iris_v4l2_ioctl,
 	.poll                           = v4l2_m2m_fop_poll,
 	.mmap                           = v4l2_m2m_fop_mmap,
 };
