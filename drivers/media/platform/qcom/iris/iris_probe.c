@@ -13,6 +13,7 @@
 #include <linux/soc/qcom/ubwc.h>
 
 #include "iris_core.h"
+#include "iris_surface_fence.h"
 #include "iris_ctrls.h"
 #include "iris_vidc.h"
 
@@ -252,6 +253,7 @@ static void iris_remove(struct platform_device *pdev)
 		return;
 
 	iris_core_deinit(core);
+	iris_surface_fence_signal_all(core);
 
 	video_unregister_device(core->vdev_dec);
 	video_unregister_device(core->vdev_enc);
@@ -286,6 +288,8 @@ static int iris_probe(struct platform_device *pdev)
 
 	core->state = IRIS_CORE_DEINIT;
 	mutex_init(&core->lock);
+	mutex_init(&core->surface_fence_lock);
+	INIT_LIST_HEAD(&core->surface_fences);
 	init_completion(&core->core_init_done);
 
 	core->response_packet = devm_kzalloc(core->dev, IFACEQ_CORE_PKT_SIZE, GFP_KERNEL);
