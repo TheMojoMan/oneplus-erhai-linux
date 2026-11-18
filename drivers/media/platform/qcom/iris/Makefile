@@ -19,6 +19,7 @@ qcom-iris-objs += iris_buffer.o \
              iris_probe.o \
              iris_resources.o \
              iris_state.o \
+             iris_surface_fence.o \
              iris_utils.o \
              iris_vidc.o \
              iris_vb2.o \
