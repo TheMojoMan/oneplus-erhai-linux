@@ -16,6 +16,15 @@ void iris_core_deinit(struct iris_core *core)
 
 	ret = pm_runtime_resume_and_get(core->dev);
 
+	/* The threaded IRQ handler takes core->lock, so the interrupt has to be
+	 * quiesced before the lock is taken: iris_vpu_power_off() ends with
+	 * disable_irq(), which synchronises with that handler, and with the lock
+	 * already held the handler can never finish -> unload deadlocks (seen as
+	 * an unkillable modprobe stuck in __synchronize_irq while irq/NN-iris
+	 * sits in iris_hfi_isr_handler).  The disable here only adds a level to
+	 * the nest count; the device is torn down right after. */
+	disable_irq(core->irq);
+
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_DEINIT) {
 		iris_fw_unload(core);
