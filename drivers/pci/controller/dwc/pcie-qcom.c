@@ -400,6 +400,8 @@ struct qcom_pcie {
 	struct notifier_block wcn_l1ss_nb;
 	u32 wcn_l1_2_th_value;
 	u32 wcn_l1_2_th_scale;
+	/* qcom_pcie_wcn_full_off: teardown done in suspend_late, resume_early owns the re-init */
+	bool wcn_full_off_done;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -445,6 +447,19 @@ static unsigned int qcom_pcie_wcn_sleep_cycle;
 module_param(qcom_pcie_wcn_sleep_cycle, uint, 0644);
 MODULE_PARM_DESC(qcom_pcie_wcn_sleep_cycle,
 		 "erhai: 1 = cold-cycle the WCN inside a system suspend/resume too (old behaviour, breaks MHI resume; default 0)");
+/*
+ * DIAGNOSTIC ONLY (default off).  The WCN is PME-capable, so the host leaves it
+ * powered across a system sleep (WoW) and the PCIe GDSC - a child of CX - stays
+ * on, which is what keeps CX from collapsing in s2idle.  With this knob set the
+ * WCN is really powered off, the GDSC is released and the host re-initialises
+ * the link on resume.  The vendor cnss/MHI stack cannot reload the firmware on
+ * a power-cycled chip, so the internal WLAN is expected to stay dead until the
+ * next reboot; use it to measure aosd/cxsd/ddr, not to ship.
+ */
+static bool qcom_pcie_wcn_full_off;
+module_param(qcom_pcie_wcn_full_off, bool, 0644);
+MODULE_PARM_DESC(qcom_pcie_wcn_full_off,
+		 "erhai: DIAGNOSTIC - power the WCN off and release the PCIe GDSC across system sleep (internal WLAN will not survive resume; default 0)");
 
 static void __qcom_pcie_perst_assert(struct qcom_pcie *pcie, bool assert)
 {
@@ -3460,6 +3475,107 @@ err_pm_runtime_put:
 	return ret;
 }
 
+/*
+ * qcom_pcie_wcn_full_off: the full teardown has to happen before the noirq
+ * phase, because dropping the GDSC (the last step) may sleep and the noirq
+ * callback cannot be replayed once the domain is off.  This pair replaces the
+ * noirq pair for the WCN controller only.
+ */
+static int qcom_pcie_wcn_full_off_suspend(struct qcom_pcie *pcie)
+{
+	struct device *dev = pcie->pci->dev;
+	int ret;
+
+	ret = dw_pcie_suspend_noirq(pcie->pci);
+	if (ret) {
+		dev_err(dev, "wcn-full-off: link teardown failed: %d\n", ret);
+		return ret;
+	}
+
+	/* Skipped by dw_pcie_suspend_noirq(): the endpoint is PME-capable. */
+	if (pcie->pci->pp.skip_pwrctrl_off)
+		pci_pwrctrl_power_off_devices(dev);
+
+	ret = icc_disable(pcie->icc_mem);
+	if (ret)
+		dev_err(dev, "wcn-full-off: icc_mem disable failed: %d\n", ret);
+	ret = icc_disable(pcie->icc_cpu);
+	if (ret)
+		dev_err(dev, "wcn-full-off: icc_cpu disable failed: %d\n", ret);
+	if (pcie->use_pm_opp)
+		dev_pm_opp_set_opp(dev, NULL);
+
+	/* Drop the PCIe GDSC: nothing on this RC is powered any more. */
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		dev_err(dev, "wcn-full-off: power domain release failed: %d\n", ret);
+
+	return 0;
+}
+
+static int qcom_pcie_wcn_full_off_resume(struct qcom_pcie *pcie)
+{
+	struct device *dev = pcie->pci->dev;
+	int ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret) {
+		dev_err(dev, "wcn-full-off: power domain restore failed: %d\n", ret);
+		return ret;
+	}
+
+	/* The pwrctrl devices were powered off, host_init must power them on. */
+	pcie->pci->pp.skip_pwrctrl_off = false;
+
+	if (pcie->use_pm_opp) {
+		ret = qcom_pcie_set_max_opp(dev);
+		if (ret)
+			return ret;
+	}
+
+	ret = icc_enable(pcie->icc_cpu);
+	if (ret)
+		return ret;
+	ret = icc_enable(pcie->icc_mem);
+	if (ret)
+		goto disable_icc_cpu;
+
+	ret = dw_pcie_resume_noirq(pcie->pci);
+	if (ret && ret != -ENODEV && ret != -EIO)
+		goto disable_icc_mem;
+
+	qcom_pcie_icc_opp_update(pcie);
+	return 0;
+
+disable_icc_mem:
+	icc_disable(pcie->icc_mem);
+disable_icc_cpu:
+	icc_disable(pcie->icc_cpu);
+	return ret;
+}
+
+static int qcom_pcie_suspend_late(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (!pcie || pcie != qcom_pcie_wcn_erhai || !qcom_pcie_wcn_full_off)
+		return 0;
+
+	pcie->wcn_full_off_done = true;
+	return qcom_pcie_wcn_full_off_suspend(pcie);
+}
+
+static int qcom_pcie_resume_early(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (!pcie || !pcie->wcn_full_off_done)
+		return 0;
+
+	pcie->wcn_full_off_done = false;
+	return qcom_pcie_wcn_full_off_resume(pcie);
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -3467,6 +3583,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
+		return 0;
+
+	/* Handled in suspend_late by the qcom_pcie_wcn_full_off path. */
+	if (pcie->wcn_full_off_done)
 		return 0;
 
 	ret = dw_pcie_suspend_noirq(pcie->pci);
@@ -3536,6 +3656,10 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
+		return 0;
+
+	/* qcom_pcie_resume_early() re-inits the link in the full-off path. */
+	if (pcie->wcn_full_off_done)
 		return 0;
 
 	if (pcie->pci->suspended) {
@@ -3641,6 +3765,8 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	.suspend_late = pm_sleep_ptr(qcom_pcie_suspend_late),
+	.resume_early = pm_sleep_ptr(qcom_pcie_resume_early),
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };
 
