@@ -1418,14 +1418,14 @@
 
 /*
  * PCIe0 / WiFi (WCN "peach", PCI 0x17cb:0x110e) — v248 Step-3a bring-up.
- * Goal: train the PCIe link + enumerate the WCN endpoint so its WLAN firmware
- * download patches the shared TME-L core (which gates Bluetooth). The WCN chip
- * is powered at bus-scan by the PCI pwrctrl-pwrseq driver, which matches the
- * wifi@0 compatible "pci17cb,1107" (WCN7850; 0x110e is not a recognised pwrseq
- * id) and runs the wcn7850-pmu power sequence (regulators + wlan-enable gpio)
- * BEFORE link training — that is what the old "disabled to avoid stall" comment
- * was missing. ath12k will NOT bind yet (real id 0x110e not in its table); that
- * is Step 3b. This step just proves PCIe + power + enumeration.
+ * The WCN chip is powered at bus-scan by the PCI pwrctrl-pwrseq driver, which
+ * matches the wifi@0 supplies to the PMU node below and runs the wcn7850-pmu
+ * power sequence (regulators + wlan-enable gpio) BEFORE link training.
+ *
+ * Branch `wifi`: the endpoint now binds to mainline ath12k instead of the
+ * vendor cnss/qcacld stack. The WCN7860 hardware definition (device id
+ * 0x110e, firmware dir WCN7860/hw2.0) was imported from yzddmr6's tree, so
+ * the node compatible is the real id.
  */
 &pcie0 {
 	/*
@@ -1533,7 +1533,7 @@
 	reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
 
 	wcn_ep: wifi@0 {
-		compatible = "pci17cb,1107";
+		compatible = "pci17cb,110e";
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
 
 		vddaon-supply = <&vreg_pmu_aon_0p59>;
