@@ -86,6 +86,7 @@ struct sc8280xp_snd_data {
 	bool jack_setup;
 	/* erhai: lifetime vote on the SEC TDM bit clock (audit F07) */
 	struct clk *sec_tdm_clk;
+	bool sec_tdm_clk_suspended;
 };
 
 static inline int sc8280xp_get_mclk_freq(struct snd_pcm_hw_params *params)
@@ -194,14 +195,22 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
  * of_clk_get_from_provider() takes a clk reference and clk_prepare_enable()
  * an enable count, and neither was ever dropped (no clk_put in this file).
  * Take the vote exactly once and hand the release to devres, which runs it
- * when the card device is torn down.
+ * when the card device is torn down. The vote is dropped across system sleep
+ * (see sc8280xp_snd_suspend_post), so the release has to skip the disable
+ * when the clock is already suspended.
  */
 static void sc8280xp_sec_tdm_clk_release(void *arg)
 {
-	struct clk *clk = arg;
+	struct sc8280xp_snd_data *data = arg;
+	struct clk *clk = data->sec_tdm_clk;
 
-	clk_disable_unprepare(clk);
+	if (!clk)
+		return;
+
+	if (!data->sec_tdm_clk_suspended)
+		clk_disable_unprepare(clk);
 	clk_put(clk);
+	data->sec_tdm_clk = NULL;
 }
 
 static void sc8280xp_vote_sec_tdm_bclk(struct snd_soc_card *card)
@@ -215,6 +224,8 @@ static void sc8280xp_vote_sec_tdm_bclk(struct snd_soc_card *card)
 
 	if (data && data->sec_tdm_clk)
 		return;			/* vote already taken */
+	if (!data)
+		return;
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,q6prm-lpass-clocks");
 	if (!np) {
@@ -240,22 +251,64 @@ static void sc8280xp_vote_sec_tdm_bclk(struct snd_soc_card *card)
 		return;
 	}
 
-	ret = devm_add_action(dev, sc8280xp_sec_tdm_clk_release, clk);
+	ret = clk_prepare_enable(clk);
 	if (ret) {
-		dev_err(dev, "failed to register SEC_TDM_IBIT cleanup: %d\n",
-			ret);
+		dev_err(dev, "failed to enable SEC_TDM_IBIT: %d\n", ret);
 		clk_put(clk);
 		return;
 	}
 
-	ret = clk_prepare_enable(clk);
-	if (ret) {
-		dev_err(dev, "failed to enable SEC_TDM_IBIT: %d\n", ret);
-		return;		/* devres still drops the reference */
-	}
+	data->sec_tdm_clk = clk;
 
-	if (data)
-		data->sec_tdm_clk = clk;
+	ret = devm_add_action(dev, sc8280xp_sec_tdm_clk_release, data);
+	if (ret) {
+		dev_err(dev, "failed to register SEC_TDM_IBIT cleanup: %d\n",
+			ret);
+		data->sec_tdm_clk = NULL;
+		clk_disable_unprepare(clk);
+		clk_put(clk);
+	}
+}
+
+/*
+ * The SEC TDM bit clock is a q6prm clock: while it is enabled the ADSP keeps
+ * LPASS powered and its RPMh DRV ("AUDIO") holds CX up, which blocks the CX
+ * collapse in s2idle. System suspend only suspends an open PCM, it does not
+ * shut it down, so a stream that is still open keeps the clock. Drop the vote
+ * once the streams and components are suspended and take it back on resume.
+ */
+static int sc8280xp_snd_suspend_post(struct snd_soc_card *card)
+{
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
+
+	snd_soc_dpcm_mutex_lock(card);
+	if (data->sec_tdm_clk && !data->sec_tdm_clk_suspended) {
+		clk_disable_unprepare(data->sec_tdm_clk);
+		data->sec_tdm_clk_suspended = true;
+	}
+	snd_soc_dpcm_mutex_unlock(card);
+
+	return 0;
+}
+
+static int sc8280xp_snd_resume_pre(struct snd_soc_card *card)
+{
+	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(card);
+	int ret = 0;
+
+	snd_soc_dpcm_mutex_lock(card);
+	if (data->sec_tdm_clk && data->sec_tdm_clk_suspended) {
+		ret = clk_prepare_enable(data->sec_tdm_clk);
+		if (!ret)
+			data->sec_tdm_clk_suspended = false;
+	}
+	snd_soc_dpcm_mutex_unlock(card);
+
+	if (ret)
+		dev_err(card->dev, "failed to re-enable the SEC TDM clock: %d\n",
+			ret);
+
+	return 0;
 }
 
 static int sc8280xp_snd_init(struct snd_soc_pcm_runtime *rtd)
@@ -621,6 +674,9 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 	ret = qcom_snd_parse_of(card);
 	if (ret)
 		return ret;
+
+	card->suspend_post = sc8280xp_snd_suspend_post;
+	card->resume_pre = sc8280xp_snd_resume_pre;
 
 	card->driver_name = data->priv->driver_name;
 	sc8280xp_add_be_ops(card);
