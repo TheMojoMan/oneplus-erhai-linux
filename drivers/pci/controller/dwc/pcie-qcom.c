@@ -3468,6 +3468,8 @@ static int qcom_pcie_wcn_full_off_suspend(struct qcom_pcie *pcie)
 	if (ret)
 		dev_err(dev, "wcn-full-off: power domain release failed: %d\n", ret);
 
+	dev_info(dev, "wcn-full-off: WCN powered off, GDSC released (ret=%d)\n", ret);
+
 	return 0;
 }
 
@@ -3515,6 +3517,10 @@ disable_icc_cpu:
 static int qcom_pcie_suspend_late(struct device *dev)
 {
 	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	dev_info(dev, "wcn-full-off: suspend_late enter (param=%d wcn=%d done=%d)\n",
+		 qcom_pcie_wcn_full_off, pcie && pcie == qcom_pcie_wcn_erhai,
+		 pcie ? pcie->wcn_full_off_done : -1);
 
 	if (!pcie || pcie != qcom_pcie_wcn_erhai || !qcom_pcie_wcn_full_off)
 		return 0;
