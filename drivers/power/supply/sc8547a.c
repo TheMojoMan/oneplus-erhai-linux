@@ -2559,9 +2559,18 @@ static void sc8547_attach_work(struct work_struct *work)
 reschedule:
 	sc->vbus_was_present = present;
 
+	/*
+	 * Freezable queue: the poller lives on the system "events" wq, so
+	 * without this it keeps issuing SMBus transfers after i2c-5 has been
+	 * suspended.  That trips "i2c-5: Transfer while suspended", leaves the
+	 * GENI SE in an error state and aborts the system sleep (seen with
+	 * mem_sleep=deep, 2026-11-22).  A freezable wq stops the poller at the
+	 * freezer stage, before the i2c controller goes down, and resumes it on
+	 * thaw.
+	 */
 	if (sc->vooc_started)
-		schedule_delayed_work(&sc->attach_work,
-				      msecs_to_jiffies(SC8547_ATTACH_POLL_MS));
+		queue_delayed_work(system_freezable_wq, &sc->attach_work,
+				   msecs_to_jiffies(SC8547_ATTACH_POLL_MS));
 }
 
 /* Arm / disarm the auto VOOC bring-up (bench control via debugfs). */
@@ -2576,7 +2585,7 @@ static void sc8547_vooc_start(struct sc8547a_device *sc)
 	sc->arm_at = jiffies;
 	sc->vooc_started = true;
 	sc8547_set_adc_enable(sc, true);	/* VBUS ADC on for the attach poll */
-	schedule_delayed_work(&sc->attach_work, 0);
+	queue_delayed_work(system_freezable_wq, &sc->attach_work, 0);
 	dev_info(sc->dev, "VOOC PHY armed (auto, %s)\n",
 		 sc->fastchg_enable ? "fastchg-enabled" : "observation");
 }
