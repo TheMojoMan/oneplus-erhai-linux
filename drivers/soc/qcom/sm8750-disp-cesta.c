@@ -88,8 +88,13 @@ static bool enable = true;
 module_param(enable, bool, 0644);
 MODULE_PARM_DESC(enable, "Let the display sequencer collapse the MDSS at system suspend");
 
+static bool verbose;
+module_param(verbose, bool, 0644);
+MODULE_PARM_DESC(verbose, "Log every step of the display CESTA handoff (diagnostic)");
+
 struct disp_cesta {
 	struct device *dev;
+	struct device *mdss;
 	void __iomem *rscc;
 	void __iomem *wrap;
 	void __iomem *crm;
@@ -236,15 +241,27 @@ static int disp_cesta_suspend_noirq(struct device *dev)
 	int ret;
 
 	c->mode2 = false;
-	if (!enable || !c->rpm_held)
+	if (!enable || !c->rpm_held) {
+		if (verbose)
+			dev_info(dev, "suspend_noirq: skipped (enable=%d rpm_held=%d)\n",
+				 enable, c->rpm_held);
 		return 0;
+	}
 
 	/* A stalled CRM hangs the next CX collapse, whatever else happens */
 	if (disp_cesta_stalled(c))
 		return -EBUSY;
 
+	if (verbose)
+		dev_info(dev, "suspend_noirq: rscc=%#x gdscr=%#x gdsc_cfg=%#x\n",
+			 readl(c->rscc + RSCC_SEQ_PWR_CTRL_STATUS),
+			 readl(c->gdsc + GDSCR), readl(c->gdsc + GDSC_CFG));
+
 	if (readl(c->gdsc + GDSCR) & GDSC_PWR_ON) {
-		dev_dbg(dev, "display still powered, skipping\n");
+		if (verbose)
+			dev_info(dev, "suspend_noirq: display still powered, skipping\n");
+		else
+			dev_dbg(dev, "display still powered, skipping\n");
 		return 0;
 	}
 
@@ -275,6 +292,8 @@ static int disp_cesta_suspend_noirq(struct device *dev)
 
 	udelay(MODE2_SETTLE_US);
 	c->mode2 = true;
+	if (verbose)
+		dev_info(dev, "suspend_noirq: mode2 reached, MDSS handed to the sequencer\n");
 
 	return 0;
 }
@@ -287,6 +306,8 @@ static int disp_cesta_resume_noirq(struct device *dev)
 	if (!c->mode2)
 		return 0;
 	c->mode2 = false;
+	if (verbose)
+		dev_info(dev, "resume_noirq: leaving mode2\n");
 
 	/* Wake the sequencer: it powers the GDSC back up and leaves mode2 */
 	if (disp_cesta_vote(c))
@@ -309,6 +330,9 @@ static int disp_cesta_prepare(struct device *dev)
 
 	/* Keep MMCX up through our noirq callbacks */
 	c->rpm_held = enable && !pm_runtime_resume_and_get(dev);
+	if (verbose)
+		dev_info(dev, "prepare: rpm_held=%d mdss_rpm=%d\n", c->rpm_held,
+			 (int)pm_runtime_status_suspended(c->mdss));
 
 	return 0;
 }
@@ -381,6 +405,8 @@ static int disp_cesta_probe(struct platform_device *pdev)
 		put_device(&mdss->dev);
 		return dev_err_probe(dev, -EINVAL, "cannot link to the MDSS\n");
 	}
+	/* Diagnostic only: the link keeps the supplier alive. */
+	c->mdss = &mdss->dev;
 	put_device(&mdss->dev);
 
 	platform_set_drvdata(pdev, c);
