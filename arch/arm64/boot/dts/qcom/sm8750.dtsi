@@ -3883,6 +3883,27 @@
 			#power-domain-cells = <1>;
 		};
 
+		/*
+		 * Display sequencer (CESTA) handoff at system suspend. The display
+		 * RSC/CRM reports the display active to the AOSS and keeps the MDSS
+		 * GDSC powered under hardware control, which keeps MMCX (and with it
+		 * CX) up for the whole sleep. The driver releases the software
+		 * client's votes at suspend so the sequencer collapses the GDSC and
+		 * reports idle (Armada patch 0567). The addresses are SoC-wide; the
+		 * GDSC register lives inside dispcc and is mapped, not claimed.
+		 */
+		display-cesta@af20000 {
+			compatible = "armada,sm8750-disp-cesta";
+			reg = <0x0 0x0af20000 0x0 0x1000>,
+			      <0x0 0x0af21000 0x0 0x7000>,
+			      <0x0 0x0af30000 0x0 0x7000>,
+			      <0x0 0x0af09000 0x0 0x8>;
+			reg-names = "rscc", "crm", "wrapper", "gdsc";
+			power-domains = <&rpmhpd RPMHPD_MMCX>;
+			required-opps = <&rpmhpd_opp_low_svs>;
+			armada,mdss = <&mdss>;
+		};
+
 		camcc: clock-controller@ade0000 {
 			compatible = "qcom,sm8750-camcc";
 			reg = <0x0 0xade0000 0x0 0x20000>;
