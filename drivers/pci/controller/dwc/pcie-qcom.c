@@ -401,6 +401,8 @@ struct qcom_pcie {
 	u32 wcn_l1_2_th_scale;
 	/* qcom_pcie_wcn_full_off: teardown done in suspend_late, resume_early owns the re-init */
 	bool wcn_full_off_done;
+	/* CESTA (pcie_sm) mapping kept for the suspend-time PWR_CTRL override */
+	void __iomem *cesta_sm;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1507,6 +1509,23 @@ MODULE_PARM_DESC(qcom_pcie_wcn_cesta,
 	"SM8750 WCN PCIe: load+start the CESTA pcie_sm SM + CRM perf-ol vote + route CLKREQ/l1ss to it (HW clock-manager that makes D3 gated-AXI-clocks safe; default 1)");
 
 /*
+ * Suspend-time CESTA power-control override (Armada patch 0566, adapted).
+ *
+ * The AOP's AOSS monitor only sees the PCI0 requestor idle while the PCIe state
+ * manager's power-control output is overridden (pci-msm sets PWR_CTRL/PWR_CTRL_MASK
+ * =1 at init, "if the override is not done then CX Power Collapse won't happen",
+ * and clears it only when it runs the SM program). Our driver DOES run the program,
+ * so the overrides are 0 while awake -- which is why the boot-time override of the
+ * original patch would be reverted at probe. Set it around s2idle instead: the link
+ * is already stopped in suspend_noirq when this runs, and the SM controls nothing
+ * until resume re-inits it. A/B via pcie_qcom.qcom_pcie_wcn_sm_override=0.
+ */
+static bool qcom_pcie_wcn_sm_override = true;
+module_param(qcom_pcie_wcn_sm_override, bool, 0644);
+MODULE_PARM_DESC(qcom_pcie_wcn_sm_override,
+	"SM8750 WCN PCIe: set the CESTA PWR_CTRL override around s2idle so the AOP sees PCI0 idle (default 1)");
+
+/*
  * CESTA usage scenario to vote: 1 = DRV {L1SS,GEN3} (CESTA drops to L1SS perf on
  * CLKREQ deassert); 0 = D0 {GEN3,GEN3} (CLKREQ deassert drops NOTHING; link
  * resources pinned while host active).
@@ -1743,11 +1762,12 @@ static void qcom_pcie_wcn_cesta_enable(struct qcom_pcie *pcie)
 	    !of_device_is_compatible(dev->of_node, "qcom,pcie-sm8750"))
 		return;
 
-	sm = ioremap(PCIE_SM_PHYS, PCIE_SM_SIZE);
+	sm = pcie->cesta_sm ?: ioremap(PCIE_SM_PHYS, PCIE_SM_SIZE);
 	if (!sm) {
 		dev_warn(dev, "wcn7880: CESTA: ioremap(pcie_sm) failed\n");
 		return;
 	}
+	pcie->cesta_sm = sm;
 
 	/* Clear the PWR_CTRL / PWR_CTRL_MASK overrides (rc_idx 0). */
 	writel(0, sm + PCIE_SM_PWR_CTRL);
@@ -1772,8 +1792,6 @@ static void qcom_pcie_wcn_cesta_enable(struct qcom_pcie *pcie)
 		 readl(sm + PCIE_SM_PC_VAL),
 		 readl(sm + PCIE_SM_PWR_CTRL_STATUS),
 		 readl(sm + PCIE_SM_CLKREQ_GATE_REQ_STATUS));
-
-	iounmap(sm);
 
 	/*
 	 * Probe the pcie_crm HW block (alive?), then push the perf-ol vote so the
@@ -1810,6 +1828,17 @@ static void qcom_pcie_wcn_cesta_enable(struct qcom_pcie *pcie)
 		dev_info(dev, "wcn7880: CESTA l1ss-timeout armed @init @PARF+0x180 = 0x%08x\n",
 			 readl(pcie->parf + PARF_L1SUB_AHB_CLK_MAX_TIMER));
 	}
+}
+
+static void qcom_pcie_wcn_cesta_override(struct qcom_pcie *pcie, bool on)
+{
+	if (!qcom_pcie_wcn_sm_override || !pcie->cesta_sm)
+		return;
+
+	writel(on ? 1 : 0, pcie->cesta_sm + PCIE_SM_PWR_CTRL);
+	writel(on ? 1 : 0, pcie->cesta_sm + PCIE_SM_PWR_CTRL_MASK);
+	dev_dbg(pcie->pci->dev, "wcn7880: CESTA PWR_CTRL override %s\n",
+		on ? "set" : "cleared");
 }
 
 /*
@@ -3566,6 +3595,13 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		 */
 		device_set_out_band_wakeup(dev);
 
+		/*
+		 * Let the AOP see the (now stopped) PCI0 requestor idle for the
+		 * sleep: without the state-manager override the requestor stays
+		 * non-idle and the SoC never reaches CX collapse (Armada 0566).
+		 */
+		qcom_pcie_wcn_cesta_override(pcie, true);
+
 		ret = icc_disable(pcie->icc_mem);
 		if (ret)
 			dev_err(dev, "Failed to disable PCIe-MEM interconnect path: %d\n", ret);
@@ -3627,6 +3663,9 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		return 0;
 
 	if (pcie->pci->suspended) {
+		/* Hand the state manager back before the link is re-initialised. */
+		qcom_pcie_wcn_cesta_override(pcie, false);
+
 		if (pcie->use_pm_opp) {
 			ret = qcom_pcie_set_max_opp(dev);
 			if (ret) {
