@@ -398,6 +398,7 @@ struct qcom_pcie {
 	 * EP+RC when the WCN endpoint binds (bus notifier) since pcie-qcom has no
 	 * post-enumeration hook. */
 	struct notifier_block wcn_l1ss_nb;
+	bool wcn_l1ss_reg;
 	u32 wcn_l1_2_th_value;
 	u32 wcn_l1_2_th_scale;
 	/* qcom_pcie_wcn_full_off: teardown done in suspend_late, resume_early owns the re-init */
@@ -2153,8 +2154,18 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
 		pcie->wcn_l1_2_th_scale = 2;
 		of_property_read_u32(dev->of_node, "qcom,l1-2-th-scale",
 				     &pcie->wcn_l1_2_th_scale);
-		pcie->wcn_l1ss_nb.notifier_call = qcom_pcie_wcn_l1ss_notify;
-		bus_register_notifier(&pci_bus_type, &pcie->wcn_l1ss_nb);
+		/*
+		 * init runs again on every resume (host re-init), so register the
+		 * bus notifier only once -- a second register warns with
+		 * "notifier callback ... already registered". host_deinit drops it
+		 * again before a real re-init, so the EP re-bind after a
+		 * full power-off still gets its L1.2 programming.
+		 */
+		if (!pcie->wcn_l1ss_reg) {
+			pcie->wcn_l1ss_nb.notifier_call = qcom_pcie_wcn_l1ss_notify;
+			bus_register_notifier(&pci_bus_type, &pcie->wcn_l1ss_nb);
+			pcie->wcn_l1ss_reg = true;
+		}
 		dev_info(dev,
 			 "wcn7880: L1SS programmer armed (LTR_L1.2 th=0x%x scale=%u, applied on EP bind)\n",
 			 pcie->wcn_l1_2_th_value, pcie->wcn_l1_2_th_scale);
@@ -2615,6 +2626,11 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+
+	if (pcie->wcn_l1ss_reg) {
+		bus_unregister_notifier(&pci_bus_type, &pcie->wcn_l1ss_nb);
+		pcie->wcn_l1ss_reg = false;
+	}
 
 	qcom_pcie_perst_assert(pcie);
 
