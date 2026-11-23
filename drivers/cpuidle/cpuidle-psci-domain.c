@@ -68,6 +68,10 @@ static int psci_pd_init(struct device_node *np, bool use_osi)
 	 */
 	if (use_osi) {
 		pd->power_off = psci_pd_power_off;
+		/*
+		 * OSI: the firmware owns the domain and its current state is unknown;
+		 * start it at the deepest state so the governor may pick it.
+		 */
 		pd->flags |= GENPD_FLAG_ACTIVE_WAKEUP | GENPD_FLAG_POWER_UNKNOWN;
 		pd->state_idx = pd->state_count ? pd->state_count - 1 : 0;
 	} else {
