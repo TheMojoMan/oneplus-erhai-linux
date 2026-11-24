@@ -30,6 +30,8 @@ struct q6apm_dai_priv_data {
 struct q6apm_lpass_dai_data {
 	struct q6apm_graph *graph[APM_PORT_MAX];
 	bool is_port_started[APM_PORT_MAX];
+	bool is_prepared[APM_PORT_MAX];
+	bool is_restored[APM_PORT_MAX];
 	struct audioreach_module_config module_config[APM_PORT_MAX];
 	struct q6apm_dai_priv_data priv[APM_PORT_MAX];
 };
@@ -144,6 +146,7 @@ static int q6hdmi_hw_params(struct snd_pcm_substream *substream,
 	int channels = hw_param_interval_c(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max;
 	int ret;
 
+	dai_data->is_restored[dai->id] = false;
 	cfg->bit_width = params_width(params);
 	cfg->sample_rate = params_rate(params);
 	cfg->num_channels = channels;
@@ -174,6 +177,7 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
 	struct audioreach_module_config *cfg = &dai_data->module_config[dai->id];
 	int channels = hw_param_interval_c(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max;
 
+	dai_data->is_restored[dai->id] = false;
 	cfg->bit_width = params_width(params);
 	cfg->sample_rate = params_rate(params);
 	cfg->num_channels = channels;
@@ -198,6 +202,8 @@ static void q6apm_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct
 		q6apm_graph_close(dai_data->graph[dai->id]);
 		dai_data->graph[dai->id] = NULL;
 	}
+	dai_data->is_prepared[dai->id] = false;
+	dai_data->is_restored[dai->id] = false;
 }
 
 static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
@@ -210,6 +216,11 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		dai_data->is_restored[dai->id] = false;
+		if (!dai_data->graph[dai->id]) {
+			dev_err(dai->dev, "No graph for APM port %d\n", dai->id);
+			return -EINVAL;
+		}
 		if (!dai_data->is_port_started[dai->id]) {
 			ret = q6apm_graph_start(dai_data->graph[dai->id]);
 			if (ret < 0)
@@ -225,45 +236,24 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	return ret;
 }
 
-static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+static int q6apm_lpass_dai_configure(struct device *dev,
+				     struct q6apm_lpass_dai_data *dai_data,
+				     int id, int stream)
 {
-	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
-	struct audioreach_module_config *cfg = &dai_data->module_config[dai->id];
-	struct q6apm_graph *graph;
-	int graph_id = dai->id;
+	struct audioreach_module_config *cfg = &dai_data->module_config[id];
 	int rc;
 
-	if (dai_data->is_port_started[dai->id]) {
-		q6apm_graph_stop(dai_data->graph[dai->id]);
-		dai_data->is_port_started[dai->id] = false;
-
-	}
-
-	/**
-	 * It is recommend to load DSP with source graph first and then sink
-	 * graph, so sequence for playback and capture will be different
-	 */
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && dai_data->graph[dai->id] == NULL) {
-		graph = q6apm_graph_open(dai->dev, NULL, dai->dev, graph_id, substream->stream);
-		if (IS_ERR(graph)) {
-			dev_err(dai->dev, "Failed to open graph (%d)\n", graph_id);
-			rc = PTR_ERR(graph);
-			return rc;
-		}
-		dai_data->graph[graph_id] = graph;
-	}
-
-	cfg->direction = substream->stream;
-	rc = q6apm_graph_media_format_pcm(dai_data->graph[dai->id], cfg);
+	cfg->direction = stream;
+	rc = q6apm_graph_media_format_pcm(dai_data->graph[id], cfg);
 	if (rc) {
-		dev_err(dai->dev, "Failed to set media format %d\n", rc);
-		goto err;
+		dev_err(dev, "Failed to set media format %d\n", rc);
+		return rc;
 	}
 
-	rc = q6apm_graph_prepare(dai_data->graph[dai->id]);
+	rc = q6apm_graph_prepare(dai_data->graph[id]);
 	if (rc) {
-		dev_err(dai->dev, "Failed to prepare Graph %d\n", rc);
-		goto err;
+		dev_err(dev, "Failed to prepare Graph %d\n", rc);
+		return rc;
 	}
 
 	/*
@@ -282,18 +272,60 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 	 * TDM_DEFAULT_SLOTS), so gating on set_tdm_slot() state would skip
 	 * this start and leave the amps without a bit-clock.
 	 */
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK &&
-	    dai->id != HDMI_RX &&
-	    dai->id != DISPLAY_PORT_RX &&
-	    !(dai->id >= DISPLAY_PORT_RX_1 && dai->id <= DISPLAY_PORT_RX_7) &&
-	    !dai_data->is_port_started[dai->id]) {
-		rc = q6apm_graph_start(dai_data->graph[dai->id]);
+	if (stream == SNDRV_PCM_STREAM_PLAYBACK &&
+	    id != HDMI_RX &&
+	    id != DISPLAY_PORT_RX &&
+	    !(id >= DISPLAY_PORT_RX_1 && id <= DISPLAY_PORT_RX_7) &&
+	    !dai_data->is_port_started[id]) {
+		rc = q6apm_graph_start(dai_data->graph[id]);
 		if (rc < 0) {
-			dev_err(dai->dev, "early BE graph start failed %d\n", rc);
-			goto err;
+			dev_err(dev, "early BE graph start failed %d\n", rc);
+			return rc;
 		}
-		dai_data->is_port_started[dai->id] = true;
+		dai_data->is_port_started[id] = true;
 	}
+
+	return 0;
+}
+
+static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
+{
+	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
+	struct q6apm_graph *graph;
+	int graph_id = dai->id;
+	int rc;
+
+	/* Stopping a just-restored port drops BCLK while codecs may be starting */
+	if (dai_data->is_restored[dai->id]) {
+		dai_data->is_restored[dai->id] = false;
+		return 0;
+	}
+
+	if (dai_data->is_port_started[dai->id]) {
+		q6apm_graph_stop(dai_data->graph[dai->id]);
+		dai_data->is_port_started[dai->id] = false;
+	}
+	dai_data->is_prepared[dai->id] = false;
+
+	/**
+	 * It is recommend to load DSP with source graph first and then sink
+	 * graph, so sequence for playback and capture will be different.
+	 * Capture may also have been released by system suspend.
+	 */
+	if (dai_data->graph[dai->id] == NULL) {
+		graph = q6apm_graph_open(dai->dev, NULL, dai->dev, graph_id, substream->stream);
+		if (IS_ERR(graph)) {
+			dev_err(dai->dev, "Failed to open graph (%d)\n", graph_id);
+			return PTR_ERR(graph);
+		}
+		dai_data->graph[graph_id] = graph;
+	}
+
+	rc = q6apm_lpass_dai_configure(dai->dev, dai_data, dai->id, substream->stream);
+	if (rc)
+		goto err;
+
+	dai_data->is_prepared[dai->id] = true;
 	return 0;
 err:
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -382,6 +414,7 @@ static int q6i2s_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	struct audioreach_module_config *cfg = &dai_data->module_config[dai->id];
 
+	dai_data->is_restored[dai->id] = false;
 	cfg->fmt = fmt;
 
 	return 0;
@@ -480,12 +513,66 @@ static const struct snd_soc_dai_ops q6hdmi_ops = {
 	.trigger	= q6apm_lpass_dai_trigger,
 };
 
+static int q6apm_lpass_dai_suspend(struct snd_soc_component *component)
+{
+	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(component->dev);
+	int i;
+
+	for (i = 0; i < APM_PORT_MAX; i++) {
+		if (!dai_data->graph[i])
+			continue;
+		if (dai_data->is_port_started[i]) {
+			q6apm_graph_stop(dai_data->graph[i]);
+			dai_data->is_port_started[i] = false;
+		}
+		q6apm_graph_close(dai_data->graph[i]);
+		dai_data->graph[i] = NULL;
+		dai_data->is_restored[i] = false;
+	}
+
+	return 0;
+}
+
+/* DPCM skips re-preparing a BE that was prepared but not running */
+static int q6apm_lpass_dai_resume(struct snd_soc_component *component)
+{
+	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(component->dev);
+	struct device *dev = component->dev;
+	struct q6apm_graph *graph;
+	int i, stream;
+
+	for (i = 0; i < APM_PORT_MAX; i++) {
+		if (!dai_data->is_prepared[i])
+			continue;
+		dai_data->is_prepared[i] = false;
+		stream = dai_data->module_config[i].direction;
+		graph = q6apm_graph_open(dev, NULL, dev, i, stream);
+		if (IS_ERR(graph)) {
+			dev_err(dev, "Failed to restore graph %d (%ld)\n", i, PTR_ERR(graph));
+			continue;
+		}
+		dai_data->graph[i] = graph;
+		if (q6apm_lpass_dai_configure(dev, dai_data, i, stream)) {
+			dev_err(dev, "Failed to restore port %d\n", i);
+			q6apm_graph_close(graph);
+			dai_data->graph[i] = NULL;
+			continue;
+		}
+		dai_data->is_prepared[i] = true;
+		dai_data->is_restored[i] = true;
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_component_driver q6apm_lpass_dai_component = {
 	.name = "q6apm-be-dai-component",
 	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
 	.be_pcm_base = AUDIOREACH_BE_PCM_BASE,
 	.use_dai_pcm_id = true,
 	.remove_order   = SND_SOC_COMP_ORDER_FIRST,
+	.suspend = q6apm_lpass_dai_suspend,
+	.resume = q6apm_lpass_dai_resume,
 };
 
 static int of_q6apm_parse_dai_data(struct device *dev,
