@@ -140,7 +140,7 @@ out:
 
 int dwc3_host_init(struct dwc3 *dwc)
 {
-	struct property_entry	props[6];
+	struct property_entry	props[8];
 	struct platform_device	*xhci;
 	int			ret, irq;
 	int			prop_idx = 0;
@@ -198,6 +198,21 @@ int dwc3_host_init(struct dwc3 *dwc)
 
 	props[prop_idx++] = PROPERTY_ENTRY_U16("num-hc-interrupters",
 					       dwc->num_hc_interrupters);
+
+	/*
+	 * Qualcomm glue manages the PHYs itself. Without this the HCD core
+	 * takes an extra phy_init() reference that is only dropped when the
+	 * roothub is destroyed, so phy_exit() never reaches init_count 0 on
+	 * host-mode system suspend and the QMP combo PHY stays powered.
+	 *
+	 * The property must live on the xHCI device, not on the dwc3-qcom
+	 * parent: upstream added it to the parent swnode and reverted it
+	 * (be7b1c68cd3e) because a DRD role switch removed the swnode while
+	 * the gadget side was still reading it. This node is destroyed with
+	 * the xHCI device on host exit, so the gadget path never sees it.
+	 */
+	if (of_device_is_compatible(dwc->dev->of_node, "qcom,snps-dwc3"))
+		props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-skip-phy-init-quirk");
 
 	if (prop_idx) {
 		ret = device_create_managed_software_node(&xhci->dev, props, NULL);
