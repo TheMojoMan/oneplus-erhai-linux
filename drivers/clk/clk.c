@@ -1537,7 +1537,7 @@ static void __init clk_unprepare_unused_subtree(struct clk_core *core)
 	}
 }
 
-static void __init clk_disable_unused_subtree(struct clk_core *core)
+static void clk_disable_unused_subtree(struct clk_core *core, bool dry_run)
 {
 	struct clk_core *child;
 	unsigned long flags;
@@ -1545,7 +1545,7 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
 	lockdep_assert_held(&prepare_lock);
 
 	hlist_for_each_entry(child, &core->children, child_node)
-		clk_disable_unused_subtree(child);
+		clk_disable_unused_subtree(child, dry_run);
 
 	if (core->flags & CLK_OPS_PARENT_ENABLE)
 		clk_core_prepare_enable(core->parent);
@@ -1564,12 +1564,17 @@ static void __init clk_disable_unused_subtree(struct clk_core *core)
 	 * back to .disable
 	 */
 	if (clk_core_is_enabled(core)) {
-		trace_clk_disable(core);
-		if (core->ops->disable_unused)
-			core->ops->disable_unused(core->hw);
-		else if (core->ops->disable)
-			core->ops->disable(core->hw);
-		trace_clk_disable_complete(core);
+		if (dry_run) {
+			pr_info("clk: unused but enabled: %s (%lu Hz)\n",
+				core->name, core->rate);
+		} else {
+			trace_clk_disable(core);
+			if (core->ops->disable_unused)
+				core->ops->disable_unused(core->hw);
+			else if (core->ops->disable)
+				core->ops->disable(core->hw);
+			trace_clk_disable_complete(core);
+		}
 	}
 
 unlock_out:
@@ -1578,7 +1583,7 @@ unlock_out:
 		clk_core_disable_unprepare(core->parent);
 }
 
-static bool clk_ignore_unused __initdata;
+static bool clk_ignore_unused;
 static int __init clk_ignore_unused_setup(char *__unused)
 {
 	clk_ignore_unused = true;
@@ -1586,17 +1591,27 @@ static int __init clk_ignore_unused_setup(char *__unused)
 }
 __setup("clk_ignore_unused", clk_ignore_unused_setup);
 
-static int __init clk_disable_unused(void)
+/*
+ * erhai: the same walk is exposed through debugfs, so the bootloader's
+ * orphan clocks can be listed (and, if wanted, disabled) AFTER every driver
+ * has probed.  `clk_ignore_unused` on the cmdline is load-bearing at 0.65 s
+ * (display/audio/USB have not taken over yet), but it also leaves clocks
+ * enabled by Mu-erhai forever -- and a running PLL or NoC clock keeps the CX
+ * domain (and the AOSS) from ever collapsing, which is exactly the
+ * aosd=0/cxsd=0 signature.  dry_run = list only, no clock is touched.
+ */
+static int clk_disable_unused_do(bool force, bool dry_run)
 {
 	struct clk_core *core;
 	int ret;
 
-	if (clk_ignore_unused) {
+	if (clk_ignore_unused && !force) {
 		pr_warn("clk: Not disabling unused clocks\n");
 		return 0;
 	}
 
-	pr_info("clk: Disabling unused clocks\n");
+	if (!dry_run)
+		pr_info("clk: Disabling unused clocks\n");
 
 	ret = clk_pm_runtime_get_all();
 	if (ret)
@@ -1608,16 +1623,18 @@ static int __init clk_disable_unused(void)
 	clk_prepare_lock();
 
 	hlist_for_each_entry(core, &clk_root_list, child_node)
-		clk_disable_unused_subtree(core);
+		clk_disable_unused_subtree(core, dry_run);
 
 	hlist_for_each_entry(core, &clk_orphan_list, child_node)
-		clk_disable_unused_subtree(core);
+		clk_disable_unused_subtree(core, dry_run);
 
-	hlist_for_each_entry(core, &clk_root_list, child_node)
-		clk_unprepare_unused_subtree(core);
+	if (!dry_run) {
+		hlist_for_each_entry(core, &clk_root_list, child_node)
+			clk_unprepare_unused_subtree(core);
 
-	hlist_for_each_entry(core, &clk_orphan_list, child_node)
-		clk_unprepare_unused_subtree(core);
+		hlist_for_each_entry(core, &clk_orphan_list, child_node)
+			clk_unprepare_unused_subtree(core);
+	}
 
 	clk_prepare_unlock();
 
@@ -1625,7 +1642,41 @@ static int __init clk_disable_unused(void)
 
 	return 0;
 }
+
+static int __init clk_disable_unused(void)
+{
+	return clk_disable_unused_do(false, false);
+}
 late_initcall_sync(clk_disable_unused);
+
+static ssize_t clk_disable_unused_write(struct file *f,
+					const char __user *ubuf,
+					size_t len, loff_t *off)
+{
+	char buf[8];
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	if (buf[0] == '1')
+		clk_disable_unused_do(true, false);
+	else if (buf[0] == '2' || buf[0] == 'r' || buf[0] == 'R')
+		clk_disable_unused_do(true, true);
+	else
+		return -EINVAL;
+
+	return len;
+}
+
+static const struct file_operations clk_disable_unused_fops = {
+	.owner	 = THIS_MODULE,
+	.open	 = simple_open,
+	.write	 = clk_disable_unused_write,
+	.llseek	 = noop_llseek,
+};
 
 static int clk_core_determine_round_nolock(struct clk_core *core,
 					   struct clk_rate_request *req)
@@ -3919,6 +3970,8 @@ static int __init clk_debug_init(void)
 			    &clk_summary_fops);
 	debugfs_create_file("clk_orphan_dump", 0444, rootdir, &orphan_list,
 			    &clk_dump_fops);
+	debugfs_create_file("clk_disable_unused", 0200, rootdir, NULL,
+			    &clk_disable_unused_fops);
 
 	mutex_lock(&clk_debug_lock);
 	hlist_for_each_entry(core, &clk_debug_list, debug_node)
