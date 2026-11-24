@@ -769,6 +769,9 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 			link->be_hw_params_fixup = sc8280xp_be_hw_params_fixup;
 			link->ops = &sc8280xp_be_ops;
 		}
+
+		/* Nothing on these cards has to play across system suspend */
+		link->ignore_suspend = 0;
 	}
 }
 
@@ -1013,6 +1016,7 @@ static struct platform_driver snd_sc8280xp_driver = {
 	.driver = {
 		.name = "snd-sc8280xp",
 		.of_match_table = snd_sc8280xp_dt_match,
+		.pm = &snd_soc_pm_ops,
 	},
 };
 module_platform_driver(snd_sc8280xp_driver);
