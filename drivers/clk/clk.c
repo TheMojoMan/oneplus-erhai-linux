@@ -1584,6 +1584,61 @@ unlock_out:
 		clk_core_disable_unprepare(core->parent);
 }
 
+/*
+ * erhai: runtime-safe variant of the walk above, for
+ * /sys/kernel/debug/clk/clk_disable_unused.
+ *
+ * The first attempt used the boot-time walk (clk_pm_runtime_get_all() + the
+ * full subtree) from debugfs and froze the pad: resuming every clock provider
+ * brought wsa_macro back with a zero-initialised regcache ("using
+ * zero-initialized flat cache") and the machine hung before the next second.
+ * A provider that is runtime-suspended is therefore SKIPPED, not resumed --
+ * a powered-down clock controller has its clocks off anyway -- and the
+ * get/put_all pair is not used at all.
+ */
+static void clk_disable_unused_subtree_safe(struct clk_core *core, bool dry_run)
+{
+	struct clk_core *child;
+	unsigned long flags;
+
+	lockdep_assert_held(&prepare_lock);
+
+	if (core->dev && pm_runtime_status_suspended(core->dev))
+		return;
+
+	hlist_for_each_entry(child, &core->children, child_node)
+		clk_disable_unused_subtree_safe(child, dry_run);
+
+	if (core->flags & CLK_OPS_PARENT_ENABLE)
+		clk_core_prepare_enable(core->parent);
+
+	flags = clk_enable_lock();
+
+	if (core->enable_count)
+		goto unlock_out;
+
+	if (core->flags & CLK_IGNORE_UNUSED)
+		goto unlock_out;
+
+	if (clk_core_is_enabled(core)) {
+		pr_info("clk: unused but enabled: %s (%lu Hz)%s\n",
+			core->name, core->rate, dry_run ? " [report only]" : "");
+		if (!dry_run) {
+			trace_clk_disable(core);
+			if (core->ops->disable_unused)
+				core->ops->disable_unused(core->hw);
+			else if (core->ops->disable)
+				core->ops->disable(core->hw);
+			trace_clk_disable_complete(core);
+		}
+	}
+
+unlock_out:
+	clk_enable_unlock(flags);
+	if (core->flags & CLK_OPS_PARENT_ENABLE)
+		clk_core_disable_unprepare(core->parent);
+}
+
 static bool clk_ignore_unused;
 static int __init clk_ignore_unused_setup(char *__unused)
 {
@@ -1654,6 +1709,8 @@ static ssize_t clk_disable_unused_write(struct file *f,
 					const char __user *ubuf,
 					size_t len, loff_t *off)
 {
+	struct clk_core *core;
+	bool dry_run;
 	char buf[8];
 
 	if (len == 0 || len >= sizeof(buf))
@@ -1663,12 +1720,20 @@ static ssize_t clk_disable_unused_write(struct file *f,
 	buf[len] = '\0';
 
 	if (buf[0] == '1')
-		clk_disable_unused_do(true, false);
+		dry_run = false;
 	else if (buf[0] == '2' || buf[0] == 'r' || buf[0] == 'R')
-		clk_disable_unused_do(true, true);
+		dry_run = true;
 	else
 		return -EINVAL;
 
+	clk_prepare_lock();
+	hlist_for_each_entry(core, &clk_root_list, child_node)
+		clk_disable_unused_subtree_safe(core, dry_run);
+	hlist_for_each_entry(core, &clk_orphan_list, child_node)
+		clk_disable_unused_subtree_safe(core, dry_run);
+	clk_prepare_unlock();
+
+	pr_info("clk: runtime unused walk done (dry_run=%d)\n", dry_run);
 	return len;
 }
 
