@@ -3516,3 +3516,32 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 	nvmem-cell-names = "offset";
 };
 
+/*
+ * Rails the WCD939x keeps enabled through system sleep.  The codec is
+ * suspended by its own PM ops, so nothing on these rails needs HPM while
+ * the SoC sleeps; LPM cuts the regulator's own quiescent current.
+ * vdd-px is on l3g, which also feeds the PCIe and camera PLL/PHY rails --
+ * both are suspended at this point.  Same set armada uses on its SM8750
+ * reference board.
+ */
+&vreg_l15b_1p8 {
+	regulator-state-mem {
+		regulator-on-in-suspend;
+		regulator-mode = <RPMH_REGULATOR_MODE_LPM>;
+	};
+};
+
+&vreg_bob1 {
+	regulator-state-mem {
+		regulator-on-in-suspend;
+		regulator-mode = <RPMH_REGULATOR_MODE_LPM>;
+	};
+};
+
+&vreg_l3g_1p2 {
+	regulator-state-mem {
+		regulator-on-in-suspend;
+		regulator-mode = <RPMH_REGULATOR_MODE_LPM>;
+	};
+};
+
