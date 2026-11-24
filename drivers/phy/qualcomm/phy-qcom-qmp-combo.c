@@ -19,6 +19,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/usb/typec.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
@@ -4175,7 +4176,7 @@ static int qmp_combo_dp_exit(struct phy *phy)
 	}
 
 	/* erhai keep-alive: see usb_exit. */
-	if (qmp->init_count <= 1)
+	if (qmp->init_count <= 1 && pm_suspend_target_state != PM_SUSPEND_MEM)
 		dev_info(qmp->dev, "erhai qmp: keep-alive, com block stays up\n");
 	else
 		qmp_combo_com_exit(qmp, false);
@@ -4425,14 +4426,20 @@ static int qmp_combo_usb_exit(struct phy *phy)
 		goto out_unlock;
 
 	/*
-	 * erhai keep-alive: never tear the common block down. The full
-	 * teardown (reset asserts + vreg drops) landed exactly when the
-	 * next dev/host entry needed the pipe clock: the dwc3 soft reset
-	 * then never completed (-110) and the recovery path hard-reset
-	 * the board (2026-08-28, #36-#38). Leaving the block up costs a
-	 * few mW and keeps the soft reset working.
+	 * erhai keep-alive: never tear the common block down across a
+	 * RUNTIME detach. The full teardown (reset asserts + vreg drops)
+	 * landed exactly when the next dev/host entry needed the pipe clock:
+	 * the dwc3 soft reset then never completed (-110) and the recovery
+	 * path hard-reset the board (2026-08-28, #36-#38). Leaving the block
+	 * up costs a few mW and keeps the soft reset working.
+	 *
+	 * A real SYSTEM suspend is different: qmp_combo_system_suspend()
+	 * resets init_count to 0 and the resume path deliberately runs a
+	 * FULL com_init (regulators + reset pulse + pipe_clk), so the COM
+	 * block can be powered down for the sleep and must not keep a CX
+	 * vote. Only the runtime path keeps the block alive.
 	 */
-	if (qmp->init_count <= 1)
+	if (qmp->init_count <= 1 && pm_suspend_target_state != PM_SUSPEND_MEM)
 		dev_info(qmp->dev, "erhai qmp: keep-alive, com block stays up\n");
 	else {
 		ret = qmp_combo_com_exit(qmp, false);
