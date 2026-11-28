@@ -4420,6 +4420,7 @@ static int qmp_combo_usb_power_on(struct phy *phy)
 	 */
 	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
 
+	qmp_configure(qmp->dev, serdes, serdes_tbl, serdes_tbl_num);
 
 	/* Tx, Rx, and PCS configurations */
 	qmp_configure_lane(qmp->dev, tx, tx_tbl, tx_tbl_num, 1);
