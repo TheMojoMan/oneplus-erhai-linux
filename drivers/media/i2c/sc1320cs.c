@@ -467,6 +467,14 @@ static int sc1320cs_get_fmt(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int sc1320cs_set_fmt(struct v4l2_subdev *sd,
+			  const struct v4l2_subdev_client_info *ci,
+			  struct v4l2_subdev_state *state,
+			  struct v4l2_subdev_format *fmt)
+{
+	return sc1320cs_get_fmt(sd, state, fmt);
+}
+
 static int sc1320cs_enum_mbus_code(struct v4l2_subdev *sd,
 				   struct v4l2_subdev_state *state,
 				   struct v4l2_subdev_mbus_code_enum *code)
@@ -502,7 +510,7 @@ static const struct v4l2_subdev_pad_ops sc1320cs_pad_ops = {
 	.enum_mbus_code = sc1320cs_enum_mbus_code,
 	.enum_frame_size = sc1320cs_enum_frame_size,
 	.get_fmt = sc1320cs_get_fmt,
-	.set_fmt = sc1320cs_get_fmt,
+	.set_fmt = sc1320cs_set_fmt,
 };
 
 static const struct v4l2_subdev_ops sc1320cs_subdev_ops = {
