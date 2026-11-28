@@ -2370,8 +2370,19 @@ static void dpu_encoder_unprep_dsc(struct dpu_encoder_virt *dpu_enc)
 /**
  * dpu_encoder_helper_phys_cleanup - helper to cleanup dpu pipeline
  * @phys_enc: Pointer to physical encoder structure
+ * @reset_ctl: reset the (shared) CTL datapath and its mixers
+ *
+ * erhai: with a split display (bonded DSI) both physical encoders share one
+ * CTL, and the slave is disabled before the master (upstream 32d04280ddeb).
+ * Resetting the CTL while the other timing engine is still streaming wedges
+ * the SM8750 DSI video engine: the panel's next command DMA never completes
+ * (`dsi_cmds2buf_tx ... -110`), the panel init aborts and every later flip
+ * fails with `hw recovery is not complete for ctl:1`.  Only the encoder that
+ * is disabled LAST (the master) resets the datapath, i.e. once both timing
+ * engines are stopped, which is what upstream's ordering intends.
  */
-void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc,
+				     bool reset_ctl)
 {
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
@@ -2380,9 +2391,11 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 
 	dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
 
-	ctl->ops.reset(ctl);
+	if (reset_ctl) {
+		ctl->ops.reset(ctl);
 
-	dpu_encoder_helper_reset_mixers(phys_enc);
+		dpu_encoder_helper_reset_mixers(phys_enc);
+	}
 
 	/*
 	 * TODO: move the once-only operation like CTL flush/trigger

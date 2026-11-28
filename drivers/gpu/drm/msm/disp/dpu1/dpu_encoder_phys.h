@@ -351,7 +351,8 @@ int dpu_encoder_helper_wait_for_irq(struct dpu_encoder_phys *phys_enc,
 		void (*func)(void *arg),
 		struct dpu_encoder_wait_info *wait_info);
 
-void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc);
+void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc,
+				     bool reset_ctl);
 
 void dpu_encoder_helper_phys_setup_cwb(struct dpu_encoder_phys *phys_enc,
 				       bool enable);

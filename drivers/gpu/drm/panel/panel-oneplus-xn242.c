@@ -28,6 +28,7 @@ struct xn242 {
 	struct gpio_desc *reset_gpio;
 	u8 display_maker;
 	bool enabled;
+	bool prepared;
 };
 
 static inline struct xn242 *
@@ -484,6 +485,9 @@ static int xn242_prepare(struct drm_panel *panel)
 	struct device *dev = &dsi->dev;
 	int ret;
 
+	if (ctx->prepared)
+		return 0;
+
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	if (ret < 0) {
 		dev_err(dev, "Failed to enable regulators: %d\n", ret);
@@ -498,7 +502,6 @@ static int xn242_prepare(struct drm_panel *panel)
 
 	ret = ctx->desc->init_sequence(ctx);
 	if (ret < 0) {
-		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 		dev_err(panel->dev, "failed to initialize panel: %d\n", ret);
 		goto fail;
 	}
@@ -514,9 +517,18 @@ static int xn242_prepare(struct drm_panel *panel)
 
 	msleep(120);
 
+	ctx->prepared = true;
+
 	return 0;
 
 fail:
+	/*
+	 * erhai: the rails were enabled above and are disabled exactly once
+	 * here. The old code also disabled them before jumping to this label,
+	 * so commit unwind (unprepare) disabled them a second and third time
+	 * -> `unbalanced disables for vreg_l13b_3p0`. Keep unprepare() a no-op
+	 * until a prepare really succeeded.
+	 */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	return ret;
@@ -525,6 +537,11 @@ fail:
 static int xn242_enable(struct drm_panel *panel)
 {
 	struct xn242 *ctx = to_xn242(panel);
+
+	/* A failed prepare leaves the rails down: do not touch the panel or
+	 * the in-cell touch on dead supplies (it only produces SPI storms). */
+	if (!ctx->prepared)
+		return 0;
 
 	/* By enable() time dsi_timing_setup() has run, so ctx->dsc is valid. */
 	ctx->enabled = true;
@@ -546,6 +563,9 @@ static int xn242_disable(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi[0]->dev;
 	int ret;
 
+	if (!ctx->enabled)
+		return 0;
+
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_NT36523_SPI)
 	/* erhai: in-cell touch shares these supplies — sleep it BEFORE they drop. */
 	nvt_ts_panel_power_off();
@@ -562,6 +582,12 @@ static int xn242_disable(struct drm_panel *panel)
 static int xn242_unprepare(struct drm_panel *panel)
 {
 	struct xn242 *ctx = to_xn242(panel);
+
+	if (!ctx->prepared)
+		return 0;
+
+	ctx->prepared = false;
+	ctx->enabled = false;
 
 	ctx->dsi[0]->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	if (ctx->dsi[1])
