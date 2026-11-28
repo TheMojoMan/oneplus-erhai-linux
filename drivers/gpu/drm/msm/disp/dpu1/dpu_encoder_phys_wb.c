@@ -551,7 +551,7 @@ static void dpu_encoder_phys_wb_disable(struct dpu_encoder_phys *phys_enc)
 	 * the legacy teardown sequence as well.
 	 */
 	if (phys_enc->dpu_kms->catalog->mdss_ver->core_major_ver >= 5)
-		dpu_encoder_helper_phys_cleanup(phys_enc);
+		dpu_encoder_helper_phys_cleanup(phys_enc, true);
 
 	phys_enc->enable_state = DPU_ENC_DISABLED;
 }
