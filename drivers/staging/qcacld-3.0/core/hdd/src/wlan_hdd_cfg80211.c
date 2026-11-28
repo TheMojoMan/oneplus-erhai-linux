@@ -28049,14 +28049,16 @@ static int __wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 #ifdef CFG80211_SET_KEY_WITH_SRC_MAC
 static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
-				     u8 key_index, bool pairwise,
+				     int link_id, u8 key_index,
+				     enum nl80211_key_type key_type,
 				     const u8 *src_addr,
 				     const u8 *mac_addr,
 				     struct key_params *params)
 #else
 static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
-				     u8 key_index, bool pairwise,
+				     int link_id, u8 key_index,
+				     enum nl80211_key_type key_type,
 				     const u8 *mac_addr,
 				     struct key_params *params)
 #endif
@@ -28066,8 +28068,7 @@ static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 	struct hdd_adapter *adapter = qdf_container_of(wdev,
 						   struct hdd_adapter,
 						   wdev);
-	/* Legacy purposes */
-	int link_id = -1;
+	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 
 	if (!adapter || wlan_hdd_validate_vdev_id(adapter->deflink->vdev_id))
 		return errno;
@@ -28110,7 +28111,8 @@ static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
-				     int link_id, u8 key_index, bool pairwise,
+				     int link_id, u8 key_index,
+				     enum nl80211_key_type key_type,
 				     const u8 *mac_addr,
 				     struct key_params *params)
 {
@@ -28118,6 +28120,7 @@ static int wlan_hdd_cfg80211_add_key(struct wiphy *wiphy,
 	/* PORT 7.2: add_key arg net_device -> wireless_dev */
 	struct net_device *ndev = wdev->netdev;
 	struct osif_vdev_sync *vdev_sync;
+	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -28252,7 +28255,8 @@ static int __wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 #ifdef CFG80211_KEY_INSTALL_SUPPORT_ON_WDEV
 static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
-				     u8 key_index, bool pairwise,
+				     int link_id, u8 key_index,
+				     enum nl80211_key_type key_type,
 				     const u8 *mac_addr, void *cookie,
 				     void (*callback)(void *cookie,
 						      struct key_params *)
@@ -28263,7 +28267,7 @@ static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 	struct hdd_adapter *adapter = qdf_container_of(wdev,
 						   struct hdd_adapter,
 						   wdev);
-	int link_id = -1;
+	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 
 	if (!adapter || wlan_hdd_validate_vdev_id(adapter->deflink->vdev_id))
 		return errno;
@@ -28284,7 +28288,8 @@ static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 #elif defined(CFG80211_MLO_KEY_OPERATION_SUPPORT)
 static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
-				     int link_id, u8 key_index, bool pairwise,
+				     int link_id, u8 key_index,
+				     enum nl80211_key_type key_type,
 				     const u8 *mac_addr, void *cookie,
 				     void (*callback)(void *cookie,
 						      struct key_params *)
@@ -28294,6 +28299,7 @@ static int wlan_hdd_cfg80211_get_key(struct wiphy *wiphy,
 	/* PORT 7.2: get_key arg net_device -> wireless_dev */
 	struct net_device *ndev = wdev->netdev;
 	struct osif_vdev_sync *vdev_sync;
+	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 
 	errno = osif_vdev_sync_op_start(ndev, &vdev_sync);
 	if (errno)
@@ -28495,14 +28501,16 @@ err:
 #ifdef CFG80211_KEY_INSTALL_SUPPORT_ON_WDEV
 static int wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
-				     u8 key_index,
-				     bool pairwise, const u8 *mac_addr)
+				     int link_id, u8 key_index,
+				     enum nl80211_key_type key_type,
+				     const u8 *mac_addr)
 {
 	int errno = -EINVAL;
 	struct osif_vdev_sync *vdev_sync;
 	struct hdd_adapter *adapter = qdf_container_of(wdev,
 						   struct hdd_adapter,
 						   wdev);
+	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 
 	if (!adapter || wlan_hdd_validate_vdev_id(adapter->deflink->vdev_id))
 		return errno;
@@ -28522,12 +28530,14 @@ static int wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
 static int wlan_hdd_cfg80211_del_key(struct wiphy *wiphy,
 				     struct wireless_dev *wdev,
 				     int link_id, u8 key_index,
-				     bool pairwise, const u8 *mac_addr)
+				     enum nl80211_key_type key_type,
+				     const u8 *mac_addr)
 {
 	int errno;
 	/* PORT 7.2: del_key arg net_device -> wireless_dev */
 	struct net_device *dev = wdev->netdev;
 	struct osif_vdev_sync *vdev_sync;
+	bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 
 	errno = osif_vdev_sync_op_start(dev, &vdev_sync);
 	if (errno)

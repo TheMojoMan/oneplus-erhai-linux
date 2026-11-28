@@ -3065,7 +3065,7 @@ __qdf_nbuf_unshare(struct sk_buff *skb)
 
 	__qdf_frag_count_dec(__qdf_nbuf_get_nr_frags(skb));
 
-	skb_new = skb_unshare(skb, GFP_ATOMIC);
+	skb_new = skb_unclone_full(skb, GFP_ATOMIC);
 	if (skb_new)
 		__qdf_frag_count_inc(__qdf_nbuf_get_nr_frags(skb_new));
 

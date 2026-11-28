@@ -175,7 +175,8 @@ static struct net_device_stats *epping_get_stats(struct net_device *dev)
 	return &adapter->stats;
 }
 
-static int epping_ndev_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
+static int epping_ndev_ioctl(struct net_device *dev, struct ifreq *ifr,
+			     void __user *data, int cmd)
 {
 	epping_adapter_t *adapter;
 	int ret = 0;
@@ -194,7 +195,7 @@ static int epping_ndev_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 		goto end;
 	}
 
-	if ((!ifr) || (!ifr->ifr_data)) {
+	if ((!ifr) || (!data)) {
 		ret = -EINVAL;
 		goto end;
 	}
@@ -351,7 +352,7 @@ static struct net_device_ops epping_drv_ops = {
 	.ndo_start_xmit = epping_hard_start_xmit,
 	.ndo_tx_timeout = epping_tx_queue_timeout,
 	.ndo_get_stats = epping_get_stats,
-	.ndo_do_ioctl = epping_ndev_ioctl,
+	.ndo_siocdevprivate = epping_ndev_ioctl,
 	.ndo_set_mac_address = epping_set_mac_address,
 	.ndo_select_queue = NULL,
 };
