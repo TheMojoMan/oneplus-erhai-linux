@@ -150,7 +150,7 @@ static void eusb2_repeater_apply_seq(struct eusb2_repeater *rptr,
 	if (!seq)
 		return;
 	for (i = 0; i + 1 < cnt; i += 2)
-		regmap_write(rptr->regmap, rptr->base + seq[i], seq[i + 1]);
+		regmap_write(rptr->regmap, seq[i], seq[i + 1]);
 }
 
 static int eusb2_repeater_parse_seq(struct device *dev, const char *prop,
@@ -174,8 +174,6 @@ static int eusb2_repeater_parse_seq(struct device *dev, const char *prop,
 static int eusb2_repeater_init(struct phy *phy)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
-
-	dev_info(rptr->dev, "erhai rptr: init\n");
 	struct device_node *np = rptr->dev->of_node;
 	struct regmap *regmap = rptr->regmap;
 	u32 poll_val;
@@ -183,6 +181,8 @@ static int eusb2_repeater_init(struct phy *phy)
 	int ret;
 	int i;
 	u8 val;
+
+	dev_info(rptr->dev, "erhai rptr: init\n");
 
 	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
 	if (ret)
@@ -202,8 +202,8 @@ static int eusb2_repeater_init(struct phy *phy)
 		eusb2_repeater_apply_seq(rptr, rptr->host_param_seq,
 					 rptr->host_param_seq_cnt);
 		/* host 19.2MHz clock force, as in OSS init (PHY_HOST_MODE) */
-		regmap_write(regmap, base + EUSB2_FORCE_EN_5, F_CLK_19P2M_EN);
-		regmap_write(regmap, base + EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN);
+		regmap_write(regmap, EUSB2_FORCE_EN_5, F_CLK_19P2M_EN);
+		regmap_write(regmap, EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN);
 	}
 
 	/* Override registers from devicetree values */
@@ -229,19 +229,19 @@ static int eusb2_repeater_init(struct phy *phy)
 	}
 
 	if (!of_property_read_u8(np, "qcom,tune-usb2-crossover", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_USB2_CROSSOVER, val);
+		regmap_write(regmap, EUSB2_TUNE_USB2_CROSSOVER, val);
 	if (!of_property_read_u8(np, "qcom,tune-usb2-slew", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_USB2_SLEW, val);
+		regmap_write(regmap, EUSB2_TUNE_USB2_SLEW, val);
 	if (!of_property_read_u8(np, "qcom,tune-usb2-equ", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_USB2_EQU, val);
+		regmap_write(regmap, EUSB2_TUNE_USB2_EQU, val);
 	if (!of_property_read_u8(np, "qcom,tune-usb2-hs-comp-cur", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_USB2_HS_COMP_CUR, val);
+		regmap_write(regmap, EUSB2_TUNE_USB2_HS_COMP_CUR, val);
 	if (!of_property_read_u8(np, "qcom,tune-eusb-slew", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_EUSB_SLEW, val);
+		regmap_write(regmap, EUSB2_TUNE_EUSB_SLEW, val);
 	if (!of_property_read_u8(np, "qcom,tune-eusb-equ", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_EUSB_EQU, val);
+		regmap_write(regmap, EUSB2_TUNE_EUSB_EQU, val);
 	if (!of_property_read_u8(np, "qcom,tune-eusb-hs-comp-cur", &val))
-		regmap_write(regmap, base + EUSB2_TUNE_EUSB_HS_COMP_CUR, val);
+		regmap_write(regmap, EUSB2_TUNE_EUSB_HS_COMP_CUR, val);
 
 	/* Wait for status OK */
 	ret = regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, poll_val,
@@ -293,7 +293,7 @@ static int eusb2_repeater_exit(struct phy *phy)
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
 
 	dev_info(rptr->dev, "erhai rptr: exit (hold in reset)\n");
-	regmap_write(rptr->regmap, rptr->base + EUSB2_EN_CTL1, 0);
+	regmap_write(rptr->regmap, EUSB2_EN_CTL1, 0);
 	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
 }
 
