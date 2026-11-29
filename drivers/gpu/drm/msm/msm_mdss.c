@@ -466,6 +466,7 @@ static int __maybe_unused mdss_runtime_suspend(struct device *dev)
 	struct msm_mdss *mdss = dev_get_drvdata(dev);
 
 	DBG("");
+	dev_info(dev, "erhai-mdss: suspend\n");
 
 	return msm_mdss_disable(mdss);
 }
@@ -473,10 +474,13 @@ static int __maybe_unused mdss_runtime_suspend(struct device *dev)
 static int __maybe_unused mdss_runtime_resume(struct device *dev)
 {
 	struct msm_mdss *mdss = dev_get_drvdata(dev);
+	int ret;
 
 	DBG("");
+	ret = msm_mdss_enable(mdss);
+	dev_info(dev, "erhai-mdss: resume %d\n", ret);
 
-	return msm_mdss_enable(mdss);
+	return ret;
 }
 
 static int __maybe_unused mdss_pm_suspend(struct device *dev)
