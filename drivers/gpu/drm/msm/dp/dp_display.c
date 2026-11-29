@@ -127,6 +127,15 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	/*
+	 * erhai: this device owns a runtime-PM reference taken by the plug
+	 * path.  It is tracked separately from @plugged because a detect()
+	 * between the plug and the unplug clears @plugged, and the unplug
+	 * handler used to skip its pm_runtime_put_sync() in that case -
+	 * leaking the reference, which kept the controller (and the whole
+	 * MDSS power domain, its parent) awake for the rest of the boot.
+	 */
+	bool plug_ref;
 
 	struct drm_device *drm_dev;
 
@@ -493,6 +502,16 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 	return 0;
 }
 
+/*
+ * erhai: temporary runtime-PM usage diagnostic (remove once the DP reference
+ * leak is understood and closed).
+ */
+static void dp_pm_log(struct device *dev, const char *tag)
+{
+	dev_info(dev, "erhai-pm: %s -> usage %d\n", tag,
+		 atomic_read(&dev->power.usage_count));
+}
+
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 {
 	int ret;
@@ -509,6 +528,8 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return ret;
 	}
+	dp->plug_ref = true;
+	dp_pm_log(&pdev->dev, "plug get");
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
 
@@ -553,8 +574,24 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
-	if (!dp->plugged)
+	if (!dp->plugged) {
+		/*
+		 * erhai: the runtime-PM reference taken by the plug path is
+		 * still ours even when @plugged was already cleared by a
+		 * detect() that ran between the plug and this unplug.  Drop it
+		 * instead of leaking it (the leak kept the controller, and
+		 * through its parent the whole MDSS power domain, active, so
+		 * mdss_runtime_suspend() never ran again and the next internal
+		 * panel unblank came back garbled).
+		 */
+		if (dp->plug_ref) {
+			dp_pm_log(&pdev->dev, "unplug early");
+			pm_runtime_put_sync(&pdev->dev);
+			dp->plug_ref = false;
+			dp_pm_log(&pdev->dev, "unplug early done");
+		}
 		return 0;
+	}
 
 	/* Don't forget modes for eDP */
 	if (!dp->msm_dp_display.is_edp)
@@ -581,10 +618,13 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
-	if (dp->plugged) {
+	if (dp->plug_ref) {
+		dp_pm_log(&pdev->dev, "unplug");
 		pm_runtime_put_sync(&pdev->dev);
-		dp->plugged = false;
+		dp->plug_ref = false;
+		dp_pm_log(&pdev->dev, "unplug done");
 	}
+	dp->plugged = false;
 
 	return 0;
 }
@@ -731,6 +771,7 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return rc;
 	}
+	dp_pm_log(&msm_dp_display->pdev->dev, "crtc-on get");
 
 	if (dp->link->sink_count == 0)
 		return -ENOTCONN;
@@ -1018,6 +1059,7 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return status;
 	}
+	dp_pm_log(&dp->pdev->dev, "detect get");
 
 	phy_deinit = msm_dp_display_host_phy_init(priv);
 
@@ -1080,6 +1122,7 @@ end:
 	 * One hotplug runs several detect() probes, so this leaked repeatedly.
 	 */
 	pm_runtime_put_sync(&dp->pdev->dev);
+	dp_pm_log(&dp->pdev->dev, "detect done");
 
 	return status;
 }
@@ -1653,7 +1696,9 @@ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 
 	msm_dp_display->power_on = false;
 
+	dp_pm_log(&msm_dp_display->pdev->dev, "crtc-off before put");
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+	dp_pm_log(&msm_dp_display->pdev->dev, "crtc-off after put");
 
 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
 }
@@ -1692,6 +1737,7 @@ void msm_dp_bridge_hpd_enable(struct drm_bridge *bridge)
 		DRM_ERROR("failed to resume power\n");
 		return;
 	}
+	dp_pm_log(&msm_dp_display->pdev->dev, "hpd-enable get");
 
 	msm_dp_aux_hpd_enable(dp->aux);
 	msm_dp_aux_hpd_intr_enable(dp->aux);
@@ -1706,6 +1752,7 @@ void msm_dp_bridge_hpd_disable(struct drm_bridge *bridge)
 	msm_dp_aux_hpd_intr_disable(dp->aux);
 	msm_dp_aux_hpd_disable(dp->aux);
 
+	dp_pm_log(&msm_dp_display->pdev->dev, "hpd-disable put");
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 }
 
