@@ -514,7 +514,7 @@ static void dp_pm_log(struct device *dev, const char *tag)
 
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 {
-	int ret;
+	int ret = 0;
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
@@ -523,13 +523,23 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	guard(mutex)(&dp->plugged_lock);
 
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		return ret;
+	/*
+	 * erhai: one plug session owns exactly one runtime-PM reference.  The
+	 * HPD path can enter here more than once for a single attach (observed:
+	 * two entries for one cable plug), and taking a reference per entry
+	 * leaked the extra ones - the unplug handler releases one, so the
+	 * controller (and through it the whole MDSS power domain) stayed
+	 * active for the rest of the boot.
+	 */
+	if (!dp->plug_ref) {
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			return ret;
+		}
+		dp->plug_ref = true;
+		dp_pm_log(&pdev->dev, "plug get");
 	}
-	dp->plug_ref = true;
-	dp_pm_log(&pdev->dev, "plug get");
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
 
