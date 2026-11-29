@@ -1050,17 +1050,27 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 
 end:
 	/*
-	 * If we detected the DPRX, leave the controller on so that it doesn't
-	 * lose the state.
+	 * If we detected the DPRX, leave the PHY and its aux transfers up so
+	 * that the controller does not lose the DPRX state.
 	 */
-	if (!priv->plugged) {
-		if (phy_deinit) {
-			msm_dp_aux_enable_xfers(priv->aux, false);
-			msm_dp_display_host_phy_exit(priv);
-		}
-
-		pm_runtime_put_sync(&dp->pdev->dev);
+	if (!priv->plugged && phy_deinit) {
+		msm_dp_aux_enable_xfers(priv->aux, false);
+		msm_dp_display_host_phy_exit(priv);
 	}
+
+	/*
+	 * erhai: always drop the reference taken above.  While a sink is
+	 * plugged the reference taken by msm_dp_hpd_plug_handle() keeps the
+	 * controller powered, so the DPRX state is not lost; leaking this one
+	 * instead let the controller - and through it the parent
+	 * ae00000.display-subsystem, i.e. both MDSS GDSCs - stay active for
+	 * the rest of the boot after the first DP hotplug.  mdss_runtime_suspend()
+	 * then never ran again, the DPU/DSI hardware was no longer reset on a
+	 * blank, and the next internal panel unblank came back half black with
+	 * coloured noise (all readable registers correct; a reboot cured it).
+	 * One hotplug runs several detect() probes, so this leaked repeatedly.
+	 */
+	pm_runtime_put_sync(&dp->pdev->dev);
 
 	return status;
 }
