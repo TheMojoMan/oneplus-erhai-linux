@@ -1464,10 +1464,34 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
 					msecs_to_jiffies(200));
 		DBG("ret=%d", ret);
-		if (ret == 0)
+		if (ret == 0) {
+			/*
+			 * erhai: no completion means the command engine never
+			 * ran (the same signature as the dead display after an
+			 * unblank: no DSI error IRQ either).  Dump enough state
+			 * to tell an unclocked controller (clocks/PLL/power
+			 * domain) from a stalled one.
+			 */
+			dev_err(&msm_host->pdev->dev,
+				"erhai-dsi%d: cmd dma timeout: ctrl=%08x status0=%08x trig=%08x len=%08x intr=%08x byte=%lu pixel=%lu esc=%lu pm=%s/%s\n",
+				msm_host->id,
+				dsi_read(msm_host, REG_DSI_CTRL),
+				dsi_read(msm_host, REG_DSI_STATUS0),
+				dsi_read(msm_host, REG_DSI_TRIG_DMA),
+				dsi_read(msm_host, REG_DSI_DMA_LEN),
+				dsi_read(msm_host, REG_DSI_INTR_CTRL),
+				clk_get_rate(msm_host->byte_clk),
+				clk_get_rate(msm_host->pixel_clk),
+				clk_get_rate(msm_host->esc_clk),
+				pm_runtime_active(&msm_host->pdev->dev) ?
+					"active" : "susp",
+				msm_host->pdev->dev.parent &&
+				pm_runtime_active(msm_host->pdev->dev.parent) ?
+					"parent-active" : "parent-susp");
 			ret = -ETIMEDOUT;
-		else
+		} else {
 			ret = len;
+		}
 	} else {
 		ret = len;
 	}
@@ -2199,6 +2223,7 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	int ret;
 
 	/* TODO: make sure dsi_cmd_mdp is idle.
 	 * Since DSI6G v1.2.0, we can set DSI_TRIG_CTRL.BLOCK_DMA_WITHIN_FRAME
@@ -2209,10 +2234,33 @@ int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 	/*
 	 * mdss interrupt is generated in mdp core clock domain
 	 * mdp clock need to be enabled to receive dsi interrupt
+	 *
+	 * erhai: the results used to be ignored.  When either the runtime
+	 * resume or the link clock enable failed, the command was still
+	 * written into a DSI controller that was not running: every command
+	 * DMA timed out (no interrupt at all), the panel driver aborted its
+	 * init and the display stayed dead until the next reboot.
 	 */
-	pm_runtime_get_sync(&msm_host->pdev->dev);
+	ret = pm_runtime_get_sync(&msm_host->pdev->dev);
+	if (ret < 0) {
+		dev_err(&msm_host->pdev->dev,
+			"erhai-dsi: resume failed (%d), parent %s\n", ret,
+			msm_host->pdev->dev.parent &&
+			pm_runtime_active(msm_host->pdev->dev.parent) ?
+			"active" : "suspended");
+		return ret;
+	}
 	cfg_hnd->ops->link_clk_set_rate(msm_host);
-	cfg_hnd->ops->link_clk_enable(msm_host);
+	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret) {
+		dev_err(&msm_host->pdev->dev,
+			"erhai-dsi: link clk enable failed (%d), byte=%lu pixel=%lu esc=%lu\n",
+			ret, clk_get_rate(msm_host->byte_clk),
+			clk_get_rate(msm_host->pixel_clk),
+			clk_get_rate(msm_host->esc_clk));
+		pm_runtime_put(&msm_host->pdev->dev);
+		return ret;
+	}
 
 	/* TODO: vote for bus bandwidth */
 
