@@ -502,16 +502,6 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 	return 0;
 }
 
-/*
- * erhai: temporary runtime-PM usage diagnostic (remove once the DP reference
- * leak is understood and closed).
- */
-static void dp_pm_log(struct device *dev, const char *tag)
-{
-	dev_info(dev, "erhai-pm: %s -> usage %d\n", tag,
-		 atomic_read(&dev->power.usage_count));
-}
-
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 {
 	int ret = 0;
@@ -538,7 +528,6 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 			return ret;
 		}
 		dp->plug_ref = true;
-		dp_pm_log(&pdev->dev, "plug get");
 	}
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
@@ -595,10 +584,8 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 		 * panel unblank came back garbled).
 		 */
 		if (dp->plug_ref) {
-			dp_pm_log(&pdev->dev, "unplug early");
 			pm_runtime_put_sync(&pdev->dev);
 			dp->plug_ref = false;
-			dp_pm_log(&pdev->dev, "unplug early done");
 		}
 		return 0;
 	}
@@ -629,10 +616,8 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->link->sink_count);
 
 	if (dp->plug_ref) {
-		dp_pm_log(&pdev->dev, "unplug");
 		pm_runtime_put_sync(&pdev->dev);
 		dp->plug_ref = false;
-		dp_pm_log(&pdev->dev, "unplug done");
 	}
 	dp->plugged = false;
 
@@ -781,7 +766,6 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return rc;
 	}
-	dp_pm_log(&msm_dp_display->pdev->dev, "crtc-on get");
 
 	if (dp->link->sink_count == 0)
 		return -ENOTCONN;
@@ -1069,7 +1053,6 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return status;
 	}
-	dp_pm_log(&dp->pdev->dev, "detect get");
 
 	phy_deinit = msm_dp_display_host_phy_init(priv);
 
@@ -1132,7 +1115,6 @@ end:
 	 * One hotplug runs several detect() probes, so this leaked repeatedly.
 	 */
 	pm_runtime_put_sync(&dp->pdev->dev);
-	dp_pm_log(&dp->pdev->dev, "detect done");
 
 	return status;
 }
@@ -1487,7 +1469,6 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
 
-	dev_info(dev, "erhai-dp: rpm suspend\n");
 	disable_irq(dp->irq);
 
 	if (dp->msm_dp_display.is_edp) {
@@ -1518,7 +1499,6 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	}
 
 	enable_irq(dp->irq);
-	dev_info(dev, "erhai-dp: rpm resume\n");
 	return 0;
 }
 
@@ -1708,9 +1688,7 @@ static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 
 	msm_dp_display->power_on = false;
 
-	dp_pm_log(&msm_dp_display->pdev->dev, "crtc-off before put");
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
-	dp_pm_log(&msm_dp_display->pdev->dev, "crtc-off after put");
 
 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
 }
@@ -1749,7 +1727,6 @@ void msm_dp_bridge_hpd_enable(struct drm_bridge *bridge)
 		DRM_ERROR("failed to resume power\n");
 		return;
 	}
-	dp_pm_log(&msm_dp_display->pdev->dev, "hpd-enable get");
 
 	msm_dp_aux_hpd_enable(dp->aux);
 	msm_dp_aux_hpd_intr_enable(dp->aux);
@@ -1764,7 +1741,6 @@ void msm_dp_bridge_hpd_disable(struct drm_bridge *bridge)
 	msm_dp_aux_hpd_intr_disable(dp->aux);
 	msm_dp_aux_hpd_disable(dp->aux);
 
-	dp_pm_log(&msm_dp_display->pdev->dev, "hpd-disable put");
 	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 }
 
