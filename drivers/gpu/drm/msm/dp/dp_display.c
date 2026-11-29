@@ -1487,6 +1487,7 @@ static int msm_dp_pm_runtime_suspend(struct device *dev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(dev);
 
+	dev_info(dev, "erhai-dp: rpm suspend\n");
 	disable_irq(dp->irq);
 
 	if (dp->msm_dp_display.is_edp) {
@@ -1517,6 +1518,7 @@ static int msm_dp_pm_runtime_resume(struct device *dev)
 	}
 
 	enable_irq(dp->irq);
+	dev_info(dev, "erhai-dp: rpm resume\n");
 	return 0;
 }
 
