@@ -126,6 +126,15 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	/*
+	 * erhai: this device owns a runtime-PM reference taken by the plug
+	 * path.  It is tracked separately from @plugged because a detect()
+	 * between the plug and the unplug clears @plugged, and the unplug
+	 * handler used to skip its pm_runtime_put_sync() in that case -
+	 * leaking the reference, which kept the controller (and the whole
+	 * MDSS power domain, its parent) awake for the rest of the boot.
+	 */
+	bool plug_ref;
 
 	struct drm_device *drm_dev;
 
@@ -488,7 +497,7 @@ static int msm_dp_display_handle_irq_hpd(struct msm_dp_display_private *dp)
 
 static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 {
-	int ret;
+	int ret = 0;
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
@@ -497,10 +506,21 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	guard(mutex)(&dp->plugged_lock);
 
-	ret = pm_runtime_resume_and_get(&pdev->dev);
-	if (ret) {
-		DRM_ERROR("failed to pm_runtime_resume\n");
-		return ret;
+	/*
+	 * erhai: one plug session owns exactly one runtime-PM reference.  The
+	 * HPD path can enter here more than once for a single attach (observed:
+	 * two entries for one cable plug), and taking a reference per entry
+	 * leaked the extra ones - the unplug handler releases one, so the
+	 * controller (and through it the whole MDSS power domain) stayed
+	 * active for the rest of the boot.
+	 */
+	if (!dp->plug_ref) {
+		ret = pm_runtime_resume_and_get(&pdev->dev);
+		if (ret) {
+			DRM_ERROR("failed to pm_runtime_resume\n");
+			return ret;
+		}
+		dp->plug_ref = true;
 	}
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
@@ -545,8 +565,22 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->link->sink_count);
 
 	guard(mutex)(&dp->plugged_lock);
-	if (!dp->plugged)
+	if (!dp->plugged) {
+		/*
+		 * erhai: the runtime-PM reference taken by the plug path is
+		 * still ours even when @plugged was already cleared by a
+		 * detect() that ran between the plug and this unplug.  Drop it
+		 * instead of leaking it (the leak kept the controller, and
+		 * through its parent the whole MDSS power domain, active, so
+		 * mdss_runtime_suspend() never ran again and the next internal
+		 * panel unblank came back garbled).
+		 */
+		if (dp->plug_ref) {
+			pm_runtime_put_sync(&pdev->dev);
+			dp->plug_ref = false;
+		}
 		return 0;
+	}
 
 	/* Don't forget modes for eDP */
 	if (!dp->msm_dp_display.is_edp)
@@ -573,10 +607,11 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
-	if (dp->plugged) {
+	if (dp->plug_ref) {
 		pm_runtime_put_sync(&pdev->dev);
-		dp->plugged = false;
+		dp->plug_ref = false;
 	}
+	dp->plugged = false;
 
 	return 0;
 }
