@@ -193,6 +193,10 @@ CONFIG_PCIEAER=y
 CONFIG_PCI_IOV=y
 CONFIG_HOTPLUG_PCI=y
 CONFIG_HOTPLUG_PCI_ACPI=y
+# Native PCIe hotplug: without pciehp the WCN Root Port stays "hotplug,
+# not handled natively", which pci_bridge_d3_possible() refuses to put into
+# D3; the PCIe GDSC (a child of CX) then never powers off in suspend.
+CONFIG_HOTPLUG_PCI_PCIE=y
 CONFIG_PCI_HOST_GENERIC=y
 CONFIG_PCI_MESON=m
 CONFIG_PCIE_QCOM=y
