@@ -717,8 +717,8 @@
 	 * v238 BT probe: the SM8750 "Peach"/BRAHMA combo has no mainline
 	 * compatible yet, but its pwrseq supply/gpio/clock layout matches
 	 * wcn7850, so bind the mainline wcn7850 power sequencer to drive
-	 * bt-enable (pm8550ve_f gpio3) + RPMH_RF_CLK1. ENABLED for BT (WiFi side
-	 * unused). bt-enable-gpios + RF clock verified against Android FDT.
+	 * bt-enable (pm8550ve_f gpio3). ENABLED for BT (WiFi side unused).
+	 * bt-enable-gpios verified against Android FDT.
 	 */
 	wcn7880-pmu {
 		compatible = "qcom,wcn7850-pmu";
@@ -748,7 +748,15 @@
 
 		status = "okay";
 
-		clocks = <&rpmhcc RPMH_RF_CLK1>;
+		/*
+		 * No RPMH_RF_CLK1 here: the WCN7860 sequencer takes the PMU's
+		 * optional clock as a dependency of both radios, so the clock
+		 * keeps an AP vote in active, wake AND sleep state whenever
+		 * either radio is powered.  The stock btpower driver only
+		 * enables it for FMD operations; normal Bluetooth power-on does
+		 * not acquire it.  A sleep-state clock vote blocks the deep
+		 * power states.
+		 */
 
 		regulators {
 			vreg_pmu_rfa_cmn: ldo0 {
@@ -1427,6 +1435,19 @@
  * 0x110e, firmware dir WCN7860/hw2.0) was imported from yzddmr6's tree, so
  * the node compatible is the real id.
  */
+/*
+ * The QCE driver keeps a 393600 kB/s MASTER_CRYPTO -> SLAVE_EBI1
+ * (QCOM_ICC_TAG_ALWAYS) request from probe until removal and has no runtime
+ * PM, so the vote would block DDR and CX collapse in suspend.  Disable the
+ * unused engine (the UFS inline ICE at 1d88000 is a different block and stays
+ * enabled); the CPU crypto implementations remain available.  Removing just
+ * the driver would leave an enabled, unbound consumer blocking provider
+ * sync_state, so the node is disabled too, and the config option is off.
+ */
+&crypto {
+	status = "disabled";
+};
+
 &pcie0 {
 	/*
 	 * v472: LTR_L1.2 threshold for the WCN link, verbatim from the Android
