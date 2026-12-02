@@ -312,6 +312,101 @@ DEFINE_SHOW_ATTRIBUTE(qcom_ddr_stats);
 DEFINE_SHOW_ATTRIBUTE(qcom_island_stats);
 DEFINE_SHOW_ATTRIBUTE(qcom_llc_scids);
 
+#define QCOM_STATS_MAX_DRV	28
+
+/*
+ * The AOP keeps the per-driver CX votes after a
+ * "{class: misc_debug, res: cx_vote}" QMP request; the answer is written
+ * right after the DDR statistics in the message RAM.  This is the same
+ * query the downstream driver exposes as cx_stats_get_ss_vote_info().
+ */
+static int qcom_cx_vote_show(struct seq_file *s, void *unused)
+{
+	void __iomem *reg = (void __iomem *)s->private;
+	void __iomem *vote;
+	u32 data[(QCOM_STATS_MAX_DRV + 3) / 4 + 1];
+	u32 entry_count;
+	u8 *levels = (u8 *)data;
+	int i, ret;
+
+	if (!qcom_stats_qmp)
+		return -EOPNOTSUPP;
+
+	ret = qmp_send(qcom_stats_qmp, "{class: misc_debug, res: cx_vote}",
+		       sizeof("{class: misc_debug, res: cx_vote}"));
+	if (ret)
+		return ret;
+
+	entry_count = readl_relaxed(reg + DDR_STATS_NUM_MODES_ADDR);
+	if (entry_count > DDR_STATS_MAX_NUM_MODES)
+		return -EINVAL;
+
+	vote = reg + DDR_STATS_ENTRY_START_ADDR +
+	       entry_count * sizeof(struct ddr_stats_entry);
+	memcpy_fromio(data, vote, sizeof(data));
+
+	for (i = 0; i < QCOM_STATS_MAX_DRV; i++)
+		seq_printf(s, "drv %2d: %u\n", i, levels[i]);
+	seq_printf(s, "final : %u\n", levels[QCOM_STATS_MAX_DRV]);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qcom_cx_vote);
+
+static void __iomem *qcom_ddr_stats_base;
+static u8 qcom_cx_vote_at_suspend[QCOM_STATS_MAX_DRV + 1];
+static bool qcom_cx_vote_at_suspend_valid;
+
+static int qcom_cx_vote_snapshot(u8 *out)
+{
+	u32 data[(QCOM_STATS_MAX_DRV + 3) / 4 + 1];
+	void __iomem *vote;
+	u32 entry_count;
+	int ret;
+
+	if (!qcom_stats_qmp || !qcom_ddr_stats_base)
+		return -ENODEV;
+
+	ret = qmp_send(qcom_stats_qmp, "{class: misc_debug, res: cx_vote}",
+		       sizeof("{class: misc_debug, res: cx_vote}"));
+	if (ret)
+		return ret;
+
+	entry_count = readl_relaxed(qcom_ddr_stats_base + DDR_STATS_NUM_MODES_ADDR);
+	if (entry_count > DDR_STATS_MAX_NUM_MODES)
+		return -EINVAL;
+
+	vote = qcom_ddr_stats_base + DDR_STATS_ENTRY_START_ADDR +
+	       entry_count * sizeof(struct ddr_stats_entry);
+	memcpy_fromio(data, vote, sizeof(data));
+	memcpy(out, data, QCOM_STATS_MAX_DRV + 1);
+
+	return 0;
+}
+
+static int qcom_cx_vote_suspend_show(struct seq_file *s, void *unused)
+{
+	int i;
+
+	if (!qcom_cx_vote_at_suspend_valid)
+		return -ENODATA;
+
+	for (i = 0; i < QCOM_STATS_MAX_DRV; i++)
+		seq_printf(s, "drv %2d: %u\n", i, qcom_cx_vote_at_suspend[i]);
+	seq_printf(s, "final : %u\n", qcom_cx_vote_at_suspend[QCOM_STATS_MAX_DRV]);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qcom_cx_vote_suspend);
+
+static int qcom_stats_suspend_late(struct device *dev)
+{
+	if (qcom_cx_vote_snapshot(qcom_cx_vote_at_suspend) == 0)
+		qcom_cx_vote_at_suspend_valid = true;
+
+	return 0;
+}
+
 static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 				       const struct stats_config *config)
 {
@@ -321,10 +416,14 @@ static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 		return;
 
 	key = readl_relaxed(reg + config->ddr_stats_offset + DDR_STATS_MAGIC_KEY_ADDR);
-	if (key == DDR_STATS_MAGIC_KEY)
+	if (key == DDR_STATS_MAGIC_KEY) {
 		debugfs_create_file("ddr_stats", 0400, root,
 				    (__force void *)reg + config->ddr_stats_offset,
 				    &qcom_ddr_stats_fops);
+		debugfs_create_file("cx_vote", 0400, root,
+				    (__force void *)reg + config->ddr_stats_offset,
+				    &qcom_cx_vote_fops);
+	}
 }
 
 static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *reg,
@@ -433,10 +532,16 @@ static int qcom_stats_probe(struct platform_device *pdev)
 			    &qcom_island_stats_fops);
 	debugfs_create_file("llc_active_scids", 0400, root, NULL,
 			    &qcom_llc_scids_fops);
+	debugfs_create_file("cx_vote_at_suspend", 0400, root, NULL,
+			    &qcom_cx_vote_suspend_fops);
 
 	platform_set_drvdata(pdev, root);
 
 	device_set_pm_not_required(&pdev->dev);
+
+	if (config->ddr_stats_offset)
+		qcom_ddr_stats_base = (void __iomem *)reg +
+				      config->ddr_stats_offset;
 
 	return 0;
 }
@@ -503,12 +608,17 @@ static const struct of_device_id qcom_stats_table[] = {
 };
 MODULE_DEVICE_TABLE(of, qcom_stats_table);
 
+static const struct dev_pm_ops qcom_stats_pm_ops = {
+	.suspend_late = qcom_stats_suspend_late,
+};
+
 static struct platform_driver qcom_stats = {
 	.probe = qcom_stats_probe,
 	.remove = qcom_stats_remove,
 	.driver = {
 		.name = "qcom_stats",
 		.of_match_table = qcom_stats_table,
+		.pm = &qcom_stats_pm_ops,
 	},
 };
 
