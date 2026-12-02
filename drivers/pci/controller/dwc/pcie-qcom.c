@@ -3761,6 +3761,18 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		device_set_out_band_wakeup(dev);
 
 		/*
+		 * Hand the stopped link to the CESTA state manager the way the
+		 * vendor driver does at DRV suspend: arm the l1ss-sleep timeout
+		 * and switch the CRM scenario from D0 to DRV.  The CRM mapping
+		 * was made at probe, so this is noirq-safe.
+		 */
+		if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
+			qcom_pcie_wcn_l1ss_to(pcie, true);
+			qcom_pcie_wcn_crm_map_drv(pcie, true);
+			dev_info(dev, "wcn7880: DRV CESTA handoff (l1ss timeout armed, map {L1SS,GEN1})\n");
+		}
+
+		/*
 		 * Let the AOP see the (now stopped) PCI0 requestor idle for the
 		 * sleep: without the state-manager override the requestor stays
 		 * non-idle and the SoC never reaches CX collapse (Armada 0566).
