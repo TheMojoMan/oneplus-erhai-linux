@@ -3846,9 +3846,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		}
 
 		/*
-		 * Let the AOP see the (now stopped) PCI0 requestor idle for the
-		 * sleep: without the state-manager override the requestor stays
-		 * non-idle and the SoC never reaches CX collapse (Armada 0566).
+		 * Optional A/B knob (default off): hold the CESTA PWR_CTRL
+		 * override across sleep.  Measured on SM8750 this keeps the
+		 * AOP reporting PCI0 CESTA even with the DRV handoff applied,
+		 * so the default leaves the state manager in charge.
 		 */
 		qcom_pcie_wcn_cesta_override(pcie, true);
 
