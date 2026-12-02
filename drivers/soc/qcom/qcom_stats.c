@@ -31,6 +31,19 @@
 #define DDR_STATS_TYPE(data)		FIELD_GET(GENMASK(15, 8), data)
 #define DDR_STATS_FREQ(data)		FIELD_GET(GENMASK(31, 16), data)
 
+/*
+ * The AOP also publishes its island statistics (SMEM 653) and the LLC
+ * island's per-SCID blockers (SMEM 661), both in the ADSP's SMEM partition.
+ * The downstream qcom_stats driver prints the same data as "island_stats";
+ * it is read-only diagnostics and names what keeps the LLC island from
+ * collapsing.
+ */
+#define ISLAND_STATS_PID		2	/* ADSP */
+#define ISLAND_STATS_SMEM_ID		653
+#define LLC_ISLAND_STATS_SMEM_ID	661
+#define MAX_ISLAND_STATS		6
+#define NUM_MAX_SCID			64
+
 static struct qmp *qcom_stats_qmp;
 
 struct subsystem_data {
@@ -90,6 +103,26 @@ struct appended_stats {
 	u32 reserved[3];
 };
 
+struct island_stats {
+	char name[16];
+	u32 count;
+	u64 last_entered_at;
+	u64 last_exited_at;
+	u64 accumulated;
+	u32 vid;
+	u32 task_id;
+	u32 reserved[3];
+};
+
+struct llc_island_stats_active_scids {
+	u32 versionID;
+	/* counters per SCID which blocks the entry or forces exit of LLC island */
+	u64 scid_count[NUM_MAX_SCID];
+	/* current SCID status */
+	u64 cur_scid_status;
+	u64 reserved[3];
+} __packed;
+
 static void qcom_print_stats(struct seq_file *s, const struct sleep_stats *stat)
 {
 	u64 accumulated = stat->accumulated;
@@ -117,6 +150,62 @@ static int qcom_subsystem_sleep_stats_show(struct seq_file *s, void *unused)
 		return 0;
 
 	qcom_print_stats(s, stat);
+
+	return 0;
+}
+
+static int qcom_island_stats_show(struct seq_file *s, void *unused)
+{
+	struct island_stats *stat;
+	size_t size;
+	int i;
+
+	/* Items are allocated lazily, so lookup pointer each time */
+	stat = qcom_smem_get(ISLAND_STATS_PID, ISLAND_STATS_SMEM_ID, &size);
+	if (IS_ERR(stat))
+		return 0;
+
+	for (i = 0; i < MAX_ISLAND_STATS; i++) {
+		if ((i + 1) * sizeof(*stat) > size)
+			break;
+		if (!stat[i].name[0] || !strcmp(stat[i].name, "DEADDEAD"))
+			continue;
+
+		seq_printf(s, "Name: %s\n", stat[i].name);
+		seq_printf(s, "Count: %u\n", stat[i].count);
+		seq_printf(s, "Last Entered At: %llu\n",
+			   (unsigned long long)stat[i].last_entered_at);
+		seq_printf(s, "Last Exited At: %llu\n",
+			   (unsigned long long)stat[i].last_exited_at);
+		seq_printf(s, "Accumulated Duration: %llu\n",
+			   (unsigned long long)stat[i].accumulated);
+		seq_printf(s, "Vid: %u\n", stat[i].vid);
+		seq_printf(s, "task_id: %u\n", stat[i].task_id);
+	}
+
+	return 0;
+}
+
+static int qcom_llc_scids_show(struct seq_file *s, void *unused)
+{
+	struct llc_island_stats_active_scids *sc;
+	size_t size;
+	int i;
+
+	sc = qcom_smem_get(ISLAND_STATS_PID, LLC_ISLAND_STATS_SMEM_ID, &size);
+	if (IS_ERR(sc))
+		return 0;
+
+	if (size < sizeof(u32) + sizeof(u64) * (NUM_MAX_SCID + 1))
+		return 0;
+
+	seq_printf(s, "versionID: %u\n", sc->versionID);
+	seq_printf(s, "cur_scid_status: %#llx\n",
+		   (unsigned long long)sc->cur_scid_status);
+	for (i = 0; i < NUM_MAX_SCID; i++)
+		if (sc->scid_count[i])
+			seq_printf(s, "scid %d: %llu\n", i,
+				   (unsigned long long)sc->scid_count[i]);
 
 	return 0;
 }
@@ -220,6 +309,8 @@ static int qcom_ddr_stats_show(struct seq_file *s, void *d)
 DEFINE_SHOW_ATTRIBUTE(qcom_soc_sleep_stats);
 DEFINE_SHOW_ATTRIBUTE(qcom_subsystem_sleep_stats);
 DEFINE_SHOW_ATTRIBUTE(qcom_ddr_stats);
+DEFINE_SHOW_ATTRIBUTE(qcom_island_stats);
+DEFINE_SHOW_ATTRIBUTE(qcom_llc_scids);
 
 static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 				       const struct stats_config *config)
@@ -338,6 +429,10 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	qcom_create_subsystem_stat_files(root, config);
 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
 	qcom_create_ddr_stat_files(root, reg, config);
+	debugfs_create_file("island_stats", 0400, root, NULL,
+			    &qcom_island_stats_fops);
+	debugfs_create_file("llc_active_scids", 0400, root, NULL,
+			    &qcom_llc_scids_fops);
 
 	platform_set_drvdata(pdev, root);
 
