@@ -121,7 +121,7 @@ struct llc_island_stats_active_scids {
 	/* current SCID status */
 	u64 cur_scid_status;
 	u64 reserved[3];
-} __packed;
+};
 
 static void qcom_print_stats(struct seq_file *s, const struct sleep_stats *stat)
 {
