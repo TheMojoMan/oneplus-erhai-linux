@@ -1556,33 +1556,32 @@ MODULE_PARM_DESC(qcom_pcie_wcn_cesta,
 /*
  * Suspend-time CESTA power-control override (Armada patch 0566, adapted).
  *
- * The AOP's AOSS monitor only sees the PCI0 requestor idle while the PCIe state
- * manager's power-control output is overridden (pci-msm sets PWR_CTRL/PWR_CTRL_MASK
- * =1 at init, "if the override is not done then CX Power Collapse won't happen",
- * and clears it only when it runs the SM program). Our driver DOES run the program,
- * so the overrides are 0 while awake -- which is why the boot-time override of the
- * original patch would be reverted at probe. Set it around s2idle instead: the link
- * is already stopped in suspend_noirq when this runs, and the SM controls nothing
- * until resume re-inits it. A/B via pcie_qcom.qcom_pcie_wcn_sm_override=0.
+ * Armada's SM8550 work holds PWR_CTRL/PWR_CTRL_MASK = 1 across sleep ("if the
+ * override is not done then CX Power Collapse won't happen").  The vendor
+ * pci-msm only sets both before it loads the CESTA SM program and clears them
+ * again in msm_pcie_cesta_load_sm_seq(), because once the SM runs it must be
+ * free to drop the PCIe resources.  Measured on SM8750: with the DRV handoff
+ * below applied and this override held, the AOP still reports the PCI0
+ * requestor as a CX power-collapse violator; clearing the override lets the
+ * handoff withdraw the vote.  Keep the knob for A/B, default off.
  */
-static bool qcom_pcie_wcn_sm_override = true;
+static bool qcom_pcie_wcn_sm_override;
 module_param(qcom_pcie_wcn_sm_override, bool, 0644);
 MODULE_PARM_DESC(qcom_pcie_wcn_sm_override,
-	"SM8750 WCN PCIe: set the CESTA PWR_CTRL override around s2idle so the AOP sees PCI0 idle (default 1)");
+	"SM8750 WCN PCIe: hold the CESTA PWR_CTRL override across s2idle (default 0; blocks the DRV handoff)");
 
 /*
- * erhai test: apply the downstream DRV-state CESTA scenario around system
- * suspend.  The vendor pci-msm hands the link to the WCN at DRV suspend:
- * it arms the l1ss-sleep timeout, applies the DRV map {L1SS,GEN1} and lets
- * the state manager drop the PCIe resources; resume restores D0 {GEN3,GEN3}
- * before the link is re-initialised.  Our suspend path stops the link but
- * never changes the D0 map, so the AOP keeps seeing the PCI0 requestor
- * active in deep.  A/B knob, default off.
+ * Apply the downstream DRV-state CESTA scenario around system suspend.  The
+ * vendor pci-msm hands the link to the WCN at DRV suspend: it arms the
+ * l1ss-sleep timeout, applies the DRV map {L1SS,GEN1} and lets the state
+ * manager drop the PCIe resources; resume restores D0 {GEN3,GEN3} before the
+ * link is re-initialised.  Without it the AOP reports the PCI0 requestor as a
+ * CX power-collapse violator through the whole sleep.
  */
-static bool qcom_pcie_wcn_suspend_drv;
+static bool qcom_pcie_wcn_suspend_drv = true;
 module_param(qcom_pcie_wcn_suspend_drv, bool, 0644);
 MODULE_PARM_DESC(qcom_pcie_wcn_suspend_drv,
-	"SM8750 WCN PCIe: apply the DRV CESTA map + l1ss timeout around system suspend (default 0)");
+	"SM8750 WCN PCIe: apply the DRV CESTA map + l1ss timeout around system suspend (default 1)");
 
 /*
  * CESTA usage scenario to vote: 1 = DRV {L1SS,GEN3} (CESTA drops to L1SS perf on
