@@ -8,6 +8,7 @@
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -407,6 +408,122 @@ static int qcom_stats_suspend_late(struct device *dev)
 	return 0;
 }
 
+/*
+ * SM8750 ("sun") AOP low-power monitor.  The vendor DT describes the
+ * sink as qcom,sys-pm-violators at 0xc320000, separate from the stats
+ * SRAM; the mainline DT does not describe it, so this diagnostic maps
+ * the address directly.  The CXPC row names the AOP driver domains that
+ * hold CX (see the downstream sys_pm_vx.c "sun" list).
+ */
+#define QCOM_VX_PHYS		0xc320000
+#define QCOM_VX_SIZE		0x400
+#define QCOM_VX_MAX_DRV		26
+
+static void __iomem *qcom_vx_base;
+
+static const char * const qcom_vx_drv_names[QCOM_VX_MAX_DRV] = {
+	"TZ", "L3", "HLOS", "HYP", "SECPROC", "AUDIO", "AUDIO CESTA", "AOP",
+	"DEBUG", "GPU", "DISPLAY", "COMPUTE_DSP", "TME_HW", "TME_SW", "MDM SW",
+	"MDM HW", "MDM Q6 CESTA", "WLAN RF", "WLAN BB", "CAM_IFE0 CESTA",
+	"CAM_IFE1", "CAM_IFE2", "PCI0 CESTA", "MM CESTA", "DDR AUX", "ARC CPRF",
+};
+
+static int qcom_vx_dump_show(struct seq_file *s, void *unused)
+{
+	void __iomem *base = qcom_vx_base;
+	u32 mode, flags, logsize, dur, ts_shift, flush, ts, val;
+	u32 itr = 0;
+	int i, j, k;
+
+	if (!base)
+		return -ENODEV;
+
+	mode = readl_relaxed(base);
+	flags = readl_relaxed(base + 4);
+	logsize = (mode >> 8) & 0xff;
+	dur = flags & 0xffff;
+	ts_shift = (flags >> 16) & 0xff;
+	flush = (flags >> 24) & 0xff;
+
+	seq_printf(s, "type=%#x logsize=%u dur_ms=%u ts_shift=%u flush=%u\n",
+		   mode & 0xff, logsize, dur, ts_shift, flush);
+	if (!mode) {
+		seq_puts(s, "(no monitor data)\n");
+		return 0;
+	}
+
+	seq_puts(s, "timestamp");
+	for (i = 0; i < QCOM_VX_MAX_DRV; i++)
+		seq_printf(s, "|%s", qcom_vx_drv_names[i]);
+	seq_puts(s, "\n");
+
+	itr = 8;
+	for (i = 0; i < logsize && i < 31; i++) {
+		u8 vx[QCOM_VX_MAX_DRV] = {0};
+		bool any = false;
+
+		if (itr + 4 > QCOM_VX_SIZE)
+			break;
+
+		ts = readl_relaxed(base + itr);
+		itr += 4;
+		if (!ts)
+			break;
+
+		for (j = 0; j < QCOM_VX_MAX_DRV; ) {
+			if (itr + 4 > QCOM_VX_SIZE)
+				return 0;
+			val = readl_relaxed(base + itr);
+			itr += 4;
+			for (k = 0; k < 4 && j < QCOM_VX_MAX_DRV; k++)
+				vx[j++] = val >> (8 * k);
+		}
+
+		for (j = 0; j < QCOM_VX_MAX_DRV; j++)
+			any |= vx[j] != 0;
+
+		seq_printf(s, "%#x", ts << ts_shift);
+		if (!any) {
+			seq_puts(s, "|(LPM enter/exit)\n");
+			continue;
+		}
+		for (j = 0; j < QCOM_VX_MAX_DRV; j++)
+			seq_printf(s, "|%u", vx[j]);
+		seq_puts(s, "\n");
+	}
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(qcom_vx_dump);
+
+static ssize_t qcom_vx_mon_write(struct file *file, const char __user *ubuf,
+				 size_t count, loff_t *pos)
+{
+	unsigned int ms;
+	int ret;
+
+	ret = kstrtouint_from_user(ubuf, count, 0, &ms);
+	if (ret)
+		return ret;
+	if (!ms || ms > 60000)
+		return -ERANGE;
+	if (!qcom_stats_qmp)
+		return -EOPNOTSUPP;
+
+	ret = qmp_send(qcom_stats_qmp,
+		       "{class:lpm_mon,type:cxpc,dur:%u,flush:1,log_once:1}",
+		       ms);
+	if (ret)
+		return ret;
+
+	return count;
+}
+
+static const struct file_operations qcom_vx_mon_fops = {
+	.open = simple_open,
+	.write = qcom_vx_mon_write,
+};
+
 static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
 				       const struct stats_config *config)
 {
@@ -535,6 +652,14 @@ static int qcom_stats_probe(struct platform_device *pdev)
 			    &qcom_llc_scids_fops);
 	debugfs_create_file("cx_vote_at_suspend", 0400, root, NULL,
 			    &qcom_cx_vote_suspend_fops);
+
+	qcom_vx_base = devm_ioremap(&pdev->dev, QCOM_VX_PHYS, QCOM_VX_SIZE);
+	if (qcom_vx_base) {
+		debugfs_create_file("vx_mon", 0200, root, NULL,
+				    &qcom_vx_mon_fops);
+		debugfs_create_file("vx_dump", 0400, root, NULL,
+				    &qcom_vx_dump_fops);
+	}
 
 	platform_set_drvdata(pdev, root);
 
