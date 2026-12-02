@@ -425,6 +425,8 @@ struct qcom_pcie {
 	bool wcn_full_off_done;
 	/* CESTA (pcie_sm) mapping kept for the suspend-time PWR_CTRL override */
 	void __iomem *cesta_sm;
+	/* CRM mapping kept for the noirq D0 restore (ioremap is not noirq-safe) */
+	void __iomem *crm_base;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1569,6 +1571,20 @@ MODULE_PARM_DESC(qcom_pcie_wcn_sm_override,
 	"SM8750 WCN PCIe: set the CESTA PWR_CTRL override around s2idle so the AOP sees PCI0 idle (default 1)");
 
 /*
+ * erhai test: apply the downstream DRV-state CESTA scenario around system
+ * suspend.  The vendor pci-msm hands the link to the WCN at DRV suspend:
+ * it arms the l1ss-sleep timeout, applies the DRV map {L1SS,GEN1} and lets
+ * the state manager drop the PCIe resources; resume restores D0 {GEN3,GEN3}
+ * before the link is re-initialised.  Our suspend path stops the link but
+ * never changes the D0 map, so the AOP keeps seeing the PCI0 requestor
+ * active in deep.  A/B knob, default off.
+ */
+static bool qcom_pcie_wcn_suspend_drv;
+module_param(qcom_pcie_wcn_suspend_drv, bool, 0644);
+MODULE_PARM_DESC(qcom_pcie_wcn_suspend_drv,
+	"SM8750 WCN PCIe: apply the DRV CESTA map + l1ss timeout around system suspend (default 0)");
+
+/*
  * CESTA usage scenario to vote: 1 = DRV {L1SS,GEN3} (CESTA drops to L1SS perf on
  * CLKREQ deassert); 0 = D0 {GEN3,GEN3} (CLKREQ deassert drops NOTHING; link
  * resources pinned while host active).
@@ -1752,6 +1768,77 @@ static void __qcom_pcie_wcn_crm_write(struct device *dev, const char *tag,
 	}
 }
 
+static u32 qcom_pcie_wcn_crm_commit(void __iomem *base, u32 st0, u32 st1)
+{
+	u32 map[CRM_NUM_PWR_STATES] = { st0, st1 };
+	u32 chn_update, ch, busy = 0;
+	int res, j, retry = 100;
+
+	/* crm_get_channel(CHN_FREE): pick the unused channel (drv0 chn regs @ base). */
+	chn_update = readl(base + CRM_CHN_UPDATE);
+	if (!chn_update)
+		ch = 0;
+	else if (chn_update & BIT(0))		/* CH0 busy -> use CH1 */
+		ch = 1;
+	else					/* CH1 busy (or other) -> use CH0 */
+		ch = 0;
+
+	/* crm_flush_cache(): perf-ol VCD, resources 0..N, pwr states 0..4. */
+	for (res = 0; res < CRM_NUM_PERFOL_RES; res++) {
+		for (j = 0; j < CRM_NUM_PWR_STATES; j++) {
+			u32 data = (res == 0) ? map[j] : 0;
+			u32 off = CRM_PERFOL_PWR_ST0 + j * CRM_PERFOL_PWR_ST_STRIDE +
+				  ch * CRM_PERFOL_CHN_DISTANCE +
+				  res * CRM_PERFOL_RES_DISTANCE;
+
+			writel(data, base + off);
+		}
+	}
+
+	/* crm_switch_channel(): request the new channel, poll CHN_BUSY. */
+	writel(BIT(ch), base + CRM_CHN_UPDATE);
+	do {
+		busy = readl(base + CRM_CHN_BUSY) & BIT(ch);
+		udelay(100);
+	} while (busy != BIT(ch) && --retry);
+
+	return ch;
+}
+
+/*
+ * The vendor driver moves CESTA to the DRV scenario when the link is handed
+ * over for DRV suspend, and back to D0 before resuming the host.  The two
+ * writes happen around system suspend, so use the mapping kept from probe
+ * (ioremap is not safe in the noirq resume callback).
+ */
+static void qcom_pcie_wcn_crm_map_drv(struct qcom_pcie *pcie, bool drv)
+{
+	if (!qcom_pcie_wcn_cesta || !pcie->crm_base)
+		return;
+
+	if (drv)
+		qcom_pcie_wcn_crm_commit(pcie->crm_base,
+					 CRM_PERF_LVL_L1SS, CRM_PERF_LVL_GEN1);
+	else
+		qcom_pcie_wcn_crm_commit(pcie->crm_base,
+					 CRM_PERF_LVL_GEN3, CRM_PERF_LVL_GEN3);
+}
+
+static void qcom_pcie_wcn_l1ss_to(struct qcom_pcie *pcie, bool arm)
+{
+	if (!pcie->parf)
+		return;
+
+	if (arm) {
+		writel(PARF_L1SUB_AHB_CLK_MAX_TIMER_RESET,
+		       pcie->parf + PARF_L1SUB_AHB_CLK_MAX_TIMER);
+		writel(PARF_L1SUB_AHB_CLK_MAX_TIMER_RESET | CESTA_L1SS_TIMEOUT_TICKS,
+		       pcie->parf + PARF_L1SUB_AHB_CLK_MAX_TIMER);
+	} else {
+		writel(0, pcie->parf + PARF_L1SUB_AHB_CLK_MAX_TIMER);
+	}
+}
+
 static void qcom_pcie_wcn_crm_vote(struct qcom_pcie *pcie)
 {
 	struct device *dev = pcie->pci->dev;
@@ -1811,6 +1898,10 @@ static void qcom_pcie_wcn_cesta_enable(struct qcom_pcie *pcie)
 		return;
 	}
 	pcie->cesta_sm = sm;
+
+	/* Keep the CRM mapping for the noirq D0 restore across system suspend. */
+	if (!pcie->crm_base)
+		pcie->crm_base = ioremap(PCIE_CRM_BASE_PHYS, PCIE_CRM_BASE_SIZE);
 
 	/* Clear the PWR_CTRL / PWR_CTRL_MASK overrides (rc_idx 0). */
 	writel(0, sm + PCIE_SM_PWR_CTRL);
@@ -3641,6 +3732,11 @@ static int qcom_pcie_wcn_full_off_resume(struct qcom_pcie *pcie)
 		return ret;
 	}
 
+	if (qcom_pcie_wcn_suspend_drv) {
+		qcom_pcie_wcn_l1ss_to(pcie, false);
+		qcom_pcie_wcn_crm_map_drv(pcie, false);
+	}
+
 	/* The pwrctrl devices were powered off, host_init must power them on. */
 	pcie->pci->pp.skip_pwrctrl_off = false;
 
@@ -3678,6 +3774,17 @@ static int qcom_pcie_suspend_late(struct device *dev)
 	dev_info(dev, "wcn-full-off: suspend_late enter (param=%d wcn=%d done=%d)\n",
 		 qcom_pcie_wcn_full_off, pcie && pcie == qcom_pcie_wcn_erhai,
 		 pcie ? pcie->wcn_full_off_done : -1);
+
+	/*
+	 * Hand the link to the CESTA state manager the way the vendor driver
+	 * does at DRV suspend: arm the l1ss-sleep timeout and switch the CRM
+	 * scenario from D0 to DRV.  Done in late-suspend (process context)
+	 * because the CRM writer may ioremap.
+	 */
+	if (pcie && pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
+		qcom_pcie_wcn_l1ss_to(pcie, true);
+		qcom_pcie_wcn_crm_map_drv(pcie, true);
+	}
 
 	if (!pcie || pcie != qcom_pcie_wcn_erhai || !qcom_pcie_wcn_full_off)
 		return 0;
@@ -3799,6 +3906,15 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		return 0;
 
 	if (pcie->pci->suspended) {
+		/*
+		 * Restore the active D0 CESTA scenario and stop the l1ss
+		 * timeout before host_init retrains the link.
+		 */
+		if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
+			qcom_pcie_wcn_l1ss_to(pcie, false);
+			qcom_pcie_wcn_crm_map_drv(pcie, false);
+		}
+
 		/* Hand the state manager back before the link is re-initialised. */
 		qcom_pcie_wcn_cesta_override(pcie, false);
 
