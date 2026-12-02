@@ -418,20 +418,44 @@ static int qcom_stats_suspend_late(struct device *dev)
 #define QCOM_VX_PHYS		0xc320000
 #define QCOM_VX_SIZE		0x400
 #define QCOM_VX_MAX_DRV		26
+#define QCOM_VX_AOSS_DRV	15
+#define QCOM_VX_MODE_AOSS	0xaa
+#define QCOM_VX_MODE_CXPC	0xcc
 
 static void __iomem *qcom_vx_base;
 
-static const char * const qcom_vx_drv_names[QCOM_VX_MAX_DRV] = {
+static const char * const qcom_vx_cxpc_names[QCOM_VX_MAX_DRV] = {
 	"TZ", "L3", "HLOS", "HYP", "SECPROC", "AUDIO", "AUDIO CESTA", "AOP",
 	"DEBUG", "GPU", "DISPLAY", "COMPUTE_DSP", "TME_HW", "TME_SW", "MDM SW",
 	"MDM HW", "MDM Q6 CESTA", "WLAN RF", "WLAN BB", "CAM_IFE0 CESTA",
 	"CAM_IFE1", "CAM_IFE2", "PCI0 CESTA", "MM CESTA", "DDR AUX", "ARC CPRF",
 };
 
+static const char * const qcom_vx_aoss_names[QCOM_VX_AOSS_DRV] = {
+	"APPS", "SP", "AUDIO", "AOP", "DEBUG", "GPU", "DISPLAY", "COMPUTE",
+	"TME", "MODEM", "WLAN RF", "WLAN BB", "CAM", "PCIE", "MM",
+};
+
+static const char * const *qcom_vx_names(u8 type, u32 *n_drv)
+{
+	switch (type) {
+	case QCOM_VX_MODE_CXPC:
+		*n_drv = QCOM_VX_MAX_DRV;
+		return qcom_vx_cxpc_names;
+	case QCOM_VX_MODE_AOSS:
+		*n_drv = QCOM_VX_AOSS_DRV;
+		return qcom_vx_aoss_names;
+	default:
+		*n_drv = 0;
+		return NULL;
+	}
+}
+
 static int qcom_vx_dump_show(struct seq_file *s, void *unused)
 {
 	void __iomem *base = qcom_vx_base;
-	u32 mode, flags, logsize, dur, ts_shift, flush, ts, val;
+	const char * const *names;
+	u32 n_drv, mode, flags, logsize, dur, ts_shift, flush, ts, val;
 	u32 itr = 0;
 	int i, j, k;
 
@@ -445,16 +469,21 @@ static int qcom_vx_dump_show(struct seq_file *s, void *unused)
 	ts_shift = (flags >> 16) & 0xff;
 	flush = (flags >> 24) & 0xff;
 
+	names = qcom_vx_names(mode & 0xff, &n_drv);
 	seq_printf(s, "type=%#x logsize=%u dur_ms=%u ts_shift=%u flush=%u\n",
 		   mode & 0xff, logsize, dur, ts_shift, flush);
 	if (!mode) {
 		seq_puts(s, "(no monitor data)\n");
 		return 0;
 	}
+	if (!names) {
+		seq_puts(s, "(unknown monitor type; raw header only)\n");
+		return 0;
+	}
 
 	seq_puts(s, "timestamp");
-	for (i = 0; i < QCOM_VX_MAX_DRV; i++)
-		seq_printf(s, "|%s", qcom_vx_drv_names[i]);
+	for (i = 0; i < n_drv; i++)
+		seq_printf(s, "|%s", names[i]);
 	seq_puts(s, "\n");
 
 	itr = 8;
@@ -470,16 +499,16 @@ static int qcom_vx_dump_show(struct seq_file *s, void *unused)
 		if (!ts)
 			break;
 
-		for (j = 0; j < QCOM_VX_MAX_DRV; ) {
+		for (j = 0; j < n_drv; ) {
 			if (itr + 4 > QCOM_VX_SIZE)
 				return 0;
 			val = readl_relaxed(base + itr);
 			itr += 4;
-			for (k = 0; k < 4 && j < QCOM_VX_MAX_DRV; k++)
+			for (k = 0; k < 4 && j < n_drv; k++)
 				vx[j++] = val >> (8 * k);
 		}
 
-		for (j = 0; j < QCOM_VX_MAX_DRV; j++)
+		for (j = 0; j < n_drv; j++)
 			any |= vx[j] != 0;
 
 		seq_printf(s, "%#x", ts << ts_shift);
@@ -487,7 +516,7 @@ static int qcom_vx_dump_show(struct seq_file *s, void *unused)
 			seq_puts(s, "|(LPM enter/exit)\n");
 			continue;
 		}
-		for (j = 0; j < QCOM_VX_MAX_DRV; j++)
+		for (j = 0; j < n_drv; j++)
 			seq_printf(s, "|%u", vx[j]);
 		seq_puts(s, "\n");
 	}
@@ -496,8 +525,8 @@ static int qcom_vx_dump_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(qcom_vx_dump);
 
-static ssize_t qcom_vx_mon_write(struct file *file, const char __user *ubuf,
-				 size_t count, loff_t *pos)
+static ssize_t qcom_vx_mon_send(const char __user *ubuf, size_t count,
+				const char *type)
 {
 	unsigned int ms;
 	int ret;
@@ -511,17 +540,34 @@ static ssize_t qcom_vx_mon_write(struct file *file, const char __user *ubuf,
 		return -EOPNOTSUPP;
 
 	ret = qmp_send(qcom_stats_qmp,
-		       "{class:lpm_mon,type:cxpc,dur:%u,flush:1,log_once:1}",
-		       ms);
+		       "{class:lpm_mon,type:%s,dur:%u,flush:1,log_once:1}",
+		       type, ms);
 	if (ret)
 		return ret;
 
 	return count;
 }
 
+static ssize_t qcom_vx_mon_write(struct file *file, const char __user *ubuf,
+				 size_t count, loff_t *pos)
+{
+	return qcom_vx_mon_send(ubuf, count, "cxpc");
+}
+
+static ssize_t qcom_vx_mon_aoss_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *pos)
+{
+	return qcom_vx_mon_send(ubuf, count, "rbsc");
+}
+
 static const struct file_operations qcom_vx_mon_fops = {
 	.open = simple_open,
 	.write = qcom_vx_mon_write,
+};
+
+static const struct file_operations qcom_vx_mon_aoss_fops = {
+	.open = simple_open,
+	.write = qcom_vx_mon_aoss_write,
 };
 
 static void qcom_create_ddr_stat_files(struct dentry *root, void __iomem *reg,
@@ -656,6 +702,8 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	if (qcom_vx_base) {
 		debugfs_create_file("vx_mon", 0200, root, NULL,
 				    &qcom_vx_mon_fops);
+		debugfs_create_file("vx_mon_aoss", 0200, root, NULL,
+				    &qcom_vx_mon_aoss_fops);
 		debugfs_create_file("vx_dump", 0400, root, NULL,
 				    &qcom_vx_dump_fops);
 	}
