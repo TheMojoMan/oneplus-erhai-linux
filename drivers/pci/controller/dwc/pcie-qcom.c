@@ -1584,6 +1584,18 @@ MODULE_PARM_DESC(qcom_pcie_wcn_suspend_drv,
 	"SM8750 WCN PCIe: apply the DRV CESTA map + l1ss timeout around system suspend (default 1)");
 
 /*
+ * Where the handoff is written: bit 0 = suspend_late (process context, link
+ * still up), bit 1 = host_deinit (noirq, just before the teardown).  Both
+ * contexts are valid in principle; 7.3.6 runs both without trouble, 7.4
+ * resets on the first deep suspend with drv=1, so this knob isolates which
+ * context (or the write values) kills it.
+ */
+static unsigned int qcom_pcie_wcn_suspend_drv_where = 3;
+module_param(qcom_pcie_wcn_suspend_drv_where, uint, 0644);
+MODULE_PARM_DESC(qcom_pcie_wcn_suspend_drv_where,
+	"SM8750 WCN PCIe: DRV handoff context bits (1=suspend_late, 2=host_deinit, default 3)");
+
+/*
  * CESTA usage scenario to vote: 1 = DRV {L1SS,GEN3} (CESTA drops to L1SS perf on
  * CLKREQ deassert); 0 = D0 {GEN3,GEN3} (CLKREQ deassert drops NOTHING; link
  * resources pinned while host active).
@@ -2723,7 +2735,7 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	 * timeout before the link is retrained (vendor DRV resume order).
 	 */
 	if (pci->suspended && pcie == qcom_pcie_wcn_erhai &&
-	    qcom_pcie_wcn_suspend_drv) {
+	    qcom_pcie_wcn_suspend_drv && qcom_pcie_wcn_suspend_drv_where) {
 		qcom_pcie_wcn_crm_map_drv(pcie, false);
 		qcom_pcie_wcn_l1ss_to(pcie, false);
 		qcom_pcie_wcn_cesta_override(pcie, false);
@@ -2793,11 +2805,12 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
 	 * and CRM registers are still accessible; writing them after
 	 * dw_pcie_suspend_noirq() returned would touch gated registers.
 	 */
-	if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
+	if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv &&
+	    (qcom_pcie_wcn_suspend_drv_where & 2)) {
 		qcom_pcie_wcn_l1ss_to(pcie, true);
 		qcom_pcie_wcn_crm_map_drv(pcie, true);
 		qcom_pcie_wcn_cesta_override(pcie, true);
-		dev_info(pci->dev, "wcn7880: DRV CESTA handoff (pre-deinit)\n");
+		dev_info(pci->dev, "wcn7880: DRV CESTA handoff (deinit)\n");
 	}
 
 	if (pcie->wcn_l1ss_reg) {
@@ -3806,9 +3819,11 @@ static int qcom_pcie_suspend_late(struct device *dev)
 	 * scenario from D0 to DRV.  Done in late-suspend (process context)
 	 * because the CRM writer may ioremap.
 	 */
-	if (pcie && pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
+	if (pcie && pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv &&
+	    (qcom_pcie_wcn_suspend_drv_where & 1)) {
 		qcom_pcie_wcn_l1ss_to(pcie, true);
 		qcom_pcie_wcn_crm_map_drv(pcie, true);
+		dev_info(dev, "wcn7880: DRV CESTA handoff (late)\n");
 	}
 
 	if (!pcie || pcie != qcom_pcie_wcn_erhai || !qcom_pcie_wcn_full_off)
