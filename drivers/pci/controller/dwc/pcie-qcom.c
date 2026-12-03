@@ -2717,6 +2717,18 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	if (ret)
 		goto err_deinit;
 
+	/*
+	 * Resuming from a DRV handoff: the controller is powered again, so
+	 * restore the active D0 CESTA scenario and disarm the l1ss-sleep
+	 * timeout before the link is retrained (vendor DRV resume order).
+	 */
+	if (pci->suspended && pcie == qcom_pcie_wcn_erhai &&
+	    qcom_pcie_wcn_suspend_drv) {
+		qcom_pcie_wcn_crm_map_drv(pcie, false);
+		qcom_pcie_wcn_l1ss_to(pcie, false);
+		qcom_pcie_wcn_cesta_override(pcie, false);
+	}
+
 	if (!pci->suspended) {
 		ret = pci_pwrctrl_create_devices(pci->dev);
 		if (ret)
@@ -2773,6 +2785,20 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+
+	/*
+	 * Hand the link to the CESTA state manager while the controller is
+	 * still powered.  On 7.4 dw_pcie_suspend_noirq() reaches this from
+	 * its stop_link path before any of the teardown below, so the PARF
+	 * and CRM registers are still accessible; writing them after
+	 * dw_pcie_suspend_noirq() returned would touch gated registers.
+	 */
+	if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
+		qcom_pcie_wcn_l1ss_to(pcie, true);
+		qcom_pcie_wcn_crm_map_drv(pcie, true);
+		qcom_pcie_wcn_cesta_override(pcie, true);
+		dev_info(pci->dev, "wcn7880: DRV CESTA handoff (pre-deinit)\n");
+	}
 
 	if (pcie->wcn_l1ss_reg) {
 		bus_unregister_notifier(&pci_bus_type, &pcie->wcn_l1ss_nb);
@@ -3834,24 +3860,10 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		device_set_out_band_wakeup(dev);
 
 		/*
-		 * Hand the stopped link to the CESTA state manager the way the
-		 * vendor driver does at DRV suspend: arm the l1ss-sleep timeout
-		 * and switch the CRM scenario from D0 to DRV.  The CRM mapping
-		 * was made at probe, so this is noirq-safe.
+		 * The DRV CESTA handoff (l1ss timeout + CRM map) is applied
+		 * earlier, in qcom_pcie_host_deinit(), while PARF/CRM are
+		 * still accessible; by now the controller has been deinited.
 		 */
-		if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
-			qcom_pcie_wcn_l1ss_to(pcie, true);
-			qcom_pcie_wcn_crm_map_drv(pcie, true);
-			dev_info(dev, "wcn7880: DRV CESTA handoff (l1ss timeout armed, map {L1SS,GEN1})\n");
-		}
-
-		/*
-		 * Optional A/B knob (default off): hold the CESTA PWR_CTRL
-		 * override across sleep.  Measured on SM8750 this keeps the
-		 * AOP reporting PCI0 CESTA even with the DRV handoff applied,
-		 * so the default leaves the state manager in charge.
-		 */
-		qcom_pcie_wcn_cesta_override(pcie, true);
 
 		ret = icc_disable(pcie->icc_mem);
 		if (ret)
@@ -3919,16 +3931,10 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 	if (pcie->pci->suspended) {
 		/*
-		 * Restore the active D0 CESTA scenario and stop the l1ss
-		 * timeout before host_init retrains the link.
+		 * The D0 CESTA restore and l1ss-timeout disarm happen in
+		 * qcom_pcie_host_init(), after the controller is powered and
+		 * before the link is retrained (see the DRV handoff there).
 		 */
-		if (pcie == qcom_pcie_wcn_erhai && qcom_pcie_wcn_suspend_drv) {
-			qcom_pcie_wcn_l1ss_to(pcie, false);
-			qcom_pcie_wcn_crm_map_drv(pcie, false);
-		}
-
-		/* Hand the state manager back before the link is re-initialised. */
-		qcom_pcie_wcn_cesta_override(pcie, false);
 
 		if (pcie->use_pm_opp) {
 			ret = qcom_pcie_set_max_opp(dev);
