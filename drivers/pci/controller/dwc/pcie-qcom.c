@@ -3862,6 +3862,23 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (pcie->wcn_full_off_done)
 		return 0;
 
+	if (pcie == qcom_pcie_wcn_erhai) {
+		struct pci_dev *rp, *ep;
+		bool pme = false, d3;
+
+		d3 = pci_host_common_d3cold_possible(pcie->pci->pp.bridge, &pme);
+		rp = pci_get_domain_bus_and_slot(0, 0, 0);
+		ep = pci_get_domain_bus_and_slot(0, 1, 0);
+		dev_info(dev,
+			 "wcn-suspend: link=%d d3cold=%d pme=%d rp_state=%d ep_state=%d suspended=%d\n",
+			 dw_pcie_link_up(pcie->pci), d3, pme,
+			 rp ? rp->current_state : -1,
+			 ep ? ep->current_state : -1,
+			 pcie->pci->suspended);
+		pci_dev_put(rp);
+		pci_dev_put(ep);
+	}
+
 	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
 		return ret;
