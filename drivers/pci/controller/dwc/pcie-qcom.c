@@ -1590,10 +1590,10 @@ MODULE_PARM_DESC(qcom_pcie_wcn_suspend_drv,
  * resets on the first deep suspend with drv=1, so this knob isolates which
  * context (or the write values) kills it.
  */
-static unsigned int qcom_pcie_wcn_suspend_drv_where = 3;
+static unsigned int qcom_pcie_wcn_suspend_drv_where = 7;
 module_param(qcom_pcie_wcn_suspend_drv_where, uint, 0644);
 MODULE_PARM_DESC(qcom_pcie_wcn_suspend_drv_where,
-	"SM8750 WCN PCIe: DRV handoff context bits (1=suspend_late, 2=host_deinit, default 3)");
+	"SM8750 WCN PCIe: DRV handoff context bits (1=suspend_late, 2=host_deinit, 4=D0 restore, default 7)");
 
 /*
  * CESTA usage scenario to vote: 1 = DRV {L1SS,GEN3} (CESTA drops to L1SS perf on
@@ -2735,7 +2735,8 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 	 * timeout before the link is retrained (vendor DRV resume order).
 	 */
 	if (pci->suspended && pcie == qcom_pcie_wcn_erhai &&
-	    qcom_pcie_wcn_suspend_drv && qcom_pcie_wcn_suspend_drv_where) {
+	    qcom_pcie_wcn_suspend_drv &&
+	    (qcom_pcie_wcn_suspend_drv_where & 4)) {
 		qcom_pcie_wcn_crm_map_drv(pcie, false);
 		qcom_pcie_wcn_l1ss_to(pcie, false);
 		qcom_pcie_wcn_cesta_override(pcie, false);
