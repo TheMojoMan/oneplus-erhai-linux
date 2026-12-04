@@ -3300,10 +3300,9 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 
 		/* Front-facing (selfie) module. The driver exports
 		 * V4L2_CID_CAMERA_ORIENTATION=FRONT so libcamera reports
-		 * location=front and applications apply the selfie-preview
-		 * mirror themselves (the sensor's H-mirror stays OFF in
-		 * sc820cs.c, so raw frames — preview, capture and video —
-		 * are un-mirrored). */
+		 * location=front.  sc820cs.c programs 0x3221=0x66, so raw
+		 * frames — preview, capture and video — are un-mirrored;
+		 * selfie-preview mirroring is an application convention. */
 		orientation = <0>;
 		rotation = <0>;
 
