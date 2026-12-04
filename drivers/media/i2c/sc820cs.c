@@ -335,16 +335,17 @@ static const struct cci_reg_sequence sc820cs_mode_3264x2448[] = {
 	{ CCI_REG8(0x578d), 0x40 },
 	{ CCI_REG8(0x57aa), 0xeb },
 	/*
-	 * 0x3221[6:5]=flip (V), [2:1]=mirror (H). 0x60 = both transforms
-	 * off (Android streams 0x66; V-flip kept): the natural, un-mirrored
-	 * readout of the scene. Selfie-preview mirroring is an application
-	 * convention, applied above this driver: with DT orientation=FRONT,
-	 * GNOME Snapshot mirrors the preview only and keeps captures
-	 * un-mirrored (erhai.dts now reports the sensor honestly). Bayer
-	 * phase is preserved across the mirror toggle (SC-series mirrors in
-	 * 2-pixel groups), so SBGGR10 stays valid.
+	 * 0x3221[6:5]=flip (V), [2:1]=mirror (H).  0x66 = V-flip + H-mirror:
+	 * the honest, un-mirrored readout of the scene (the value Android
+	 * streams, and what the rear SC1320CS uses).  0x60 leaves the H-mirror
+	 * off, which this module reads out mirrored - front photos/video came
+	 * out reversed (owner test 2026-12-03).  Selfie-preview mirroring is an
+	 * application convention above this driver; ErhaiCam no longer flips,
+	 * so preview and capture are both honest.  Bayer phase is preserved
+	 * across the mirror toggle (SC-series mirrors in 2-pixel groups), so
+	 * SBGGR10 stays valid.
 	 */
-	{ CCI_REG8(0x3221), 0x60 },
+	{ CCI_REG8(0x3221), 0x66 },
 	{ CCI_REG8(0x301f), 0x0e },
 	{ CCI_REG8(0x3200), 0x00 },
 	{ CCI_REG8(0x3201), 0x00 },
