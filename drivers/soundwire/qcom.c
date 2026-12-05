@@ -238,7 +238,11 @@ struct qcom_swrm_ctrl {
 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
 	s16 page1_cache[SDW_MAX_DEVICES + 1];
 	s16 page2_cache[SDW_MAX_DEVICES + 1];
-	unsigned int reg_layout_local[SWRM_OFFSET_DP_SAMPLECTRL2_BANK + 1];
+	/* Must cover every SWRM_OFFSET_* entry: the EE0 copy below feeds
+	 * ctrl->reg_layout, and a truncated table made the DP PCM port control
+	 * read out-of-bounds (0x1 -> unaligned 0x101 write in
+	 * qcom_swrm_port_enable, oops on the first playback). */
+	unsigned int reg_layout_local[SWRM_OFFSET_DP_PCM_PORT_CTRL + 1];
 
 	bool sleep_suspended;
 };
