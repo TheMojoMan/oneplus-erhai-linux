@@ -2987,7 +2987,7 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 /* ---------------------------------------------------------------------------
  * Rear main camera — SmartSens SC1320CS 13MP (Phase-A bring-up)
  * CCI0 master1 (gpio115 SDA / gpio116 SCL), slave 0x36, chip id 0xc658,
- * MCLK cambistmclkcc MCLK1 (gpio90, 19.2MHz), reset pm8550ve_i gpio5.
+ * MCLK cambistmclkcc MCLK1 (gpio90, 24MHz), reset pm8550ve_i gpio5.
  * Rails: vana L16B 2.8V, vio L4B 1.8V, vdig L1I 1.2V, vaf L9B 2.8V.
  * Ground truth: captures/camera-bringup-2026-07-11/CAMERA-GROUNDTRUTH.md
  * ------------------------------------------------------------------------- */
@@ -3203,7 +3203,7 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 				clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK1_CLK>;
 				clock-names = "cam_clk";
 				assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK1_CLK>;
-				assigned-clock-rates = <19200000>;
+				assigned-clock-rates = <24000000>;
 
 				pinctrl-names = "default";
 				pinctrl-0 = <&cam_rear_mclk_default>;
@@ -3235,14 +3235,17 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 						remote-endpoint = <&camss_csiphy4>;
 						data-lanes = <0 1 2 3>;
 						/*
-						 * Android CAM_START_PHYDEV for PHY-4:
-						 * Datarate 1200000000 per lane, so the
-						 * DDR link clock is half that. camss
-						 * takes the rate it actually programs
-						 * from the sensor's V4L2_CID_LINK_FREQ,
-						 * not from here; keep the two in step.
+						 * Android CAM_START_PHYDEV for PHY-4 at
+						 * the 19.2 MHz MCLK: Datarate
+						 * 1200000000 per lane.  The 30 fps
+						 * mode raises the MCLK to 24 MHz, so
+						 * the DDR link clock scales to
+						 * 750000000.  camss takes the rate it
+						 * actually programs from the sensor's
+						 * V4L2_CID_LINK_FREQ, not from here;
+						 * keep the two in step.
 						 */
-						link-frequencies = /bits/ 64 <600000000>;
+						link-frequencies = /bits/ 64 <750000000>;
 					};
 				};
 			};
@@ -3271,7 +3274,7 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 /*
  * Front camera — SmartSens SC820CS 8MP (Phase-A bring-up).
  * GENI I2C (qupv3_se9 = i2c@884000), slave 7-bit 0x10 (Android write 0x20),
- * chip id 0xd154, CSIPHY5. MCLK cambistmclkcc MCLK4 (gpio93, 19.2MHz), reset
+ * chip id 0xd154, CSIPHY5. MCLK cambistmclkcc MCLK4 (gpio93, 24MHz), reset
  * tlmm gpio7. Rails: vana L16B 2.8V, vio L4B 1.8V, vdig L11B 1.2V (no AF).
  * Ground truth: captures/camera-bringup-2026-07-11/erhai_camera_overlay_common_evb.dtsi
  * (qcom,cam-sensor1) + CAMERA-GROUNDTRUTH.md.
@@ -3291,7 +3294,7 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 		clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
 		clock-names = "cam_clk";
 		assigned-clocks = <&cambistmclkcc CAM_BIST_MCLK_CC_MCLK4_CLK>;
-		assigned-clock-rates = <19200000>;
+		assigned-clock-rates = <24000000>;
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam_front_mclk_default>;
@@ -3311,14 +3314,15 @@ pinctrl-names = "wls_charge_int_active", "wls_charge_int_sleep",
 		cam_vdig-supply = <&vreg_l11b_1p0>;
 
 		/* MIPI CSI-2 D-PHY 4-lane out -> CAMSS CSIPHY5.
-		 * Android CAM_START_PHYDEV PHY-5: Datarate 736000000/lane, so
-		 * the DDR link clock is half; camss takes the rate from the
-		 * sensor's V4L2_CID_LINK_FREQ, keep the two in step. */
+		 * Android CAM_START_PHYDEV PHY-5: Datarate 736000000/lane at
+		 * the 19.2 MHz MCLK.  The 30 fps mode raises the MCLK to 24 MHz,
+		 * so the DDR link scales to 460000000; camss takes the rate from
+		 * the sensor's V4L2_CID_LINK_FREQ, keep the two in step. */
 		port {
 			sc820cs_ep: endpoint {
 				remote-endpoint = <&camss_csiphy5>;
 				data-lanes = <0 1 2 3>;
-				link-frequencies = /bits/ 64 <368000000>;
+				link-frequencies = /bits/ 64 <460000000>;
 			};
 		};
 	};
