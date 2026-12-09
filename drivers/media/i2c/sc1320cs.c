@@ -20,7 +20,7 @@
  * making (see the mode table below).
  *
  * Ground truth: captures/camera-bringup-2026-07-11/CAMERA-GROUNDTRUTH.md
- *  rear: CCI0 master1, CSIPHY4, MCLK cambistmclkcc MCLK1 (gpio90, 19.2MHz),
+ *  rear: CCI0 master1, CSIPHY4, MCLK cambistmclkcc MCLK1 (gpio90, 24MHz),
  *  reset pm8550ve_i gpio5, vana L16B 2.8V / vio L4B 1.8V / vdig L1I 1.2V /
  *  vaf L9B 2.8V.
  */
@@ -45,21 +45,23 @@
 #define SC1320CS_REG_SW_RESET		CCI_REG8(0x0103)
 #define SC1320CS_REG_STREAM		CCI_REG8(0x0100)
 
-#define SC1320CS_MCLK_RATE		19200000UL
+#define SC1320CS_MCLK_RATE		24000000UL
 
 #define SC1320CS_DATA_LANES		4
 #define SC1320CS_RAW10_BPP		10
 
 /*
- * Measured from Android with the rear camera streaming this same mode:
+ * Measured from Android with the rear camera streaming this same mode at the
+ * 19.2 MHz MCLK:
  *
  *   CAM_START_PHYDEV: 4, CSID:2, Type: DPHY, ... Datarate: 1200000000,
  *   Settlecount: 30
  *
- * Datarate is per lane, so the DDR link clock is half of it. camss needs this
- * as V4L2_CID_LINK_FREQ to compute the CSIPHY settle count; without the
- * control it refuses to stream ("Cannot get CSI2 transmitter's link
- * frequency").
+ * Datarate is per lane, so the DDR link clock is half of it. The 30 fps mode
+ * runs the same PLL at a 24 MHz MCLK, i.e. 1.25x the 1.2 Gbps rate ->
+ * 750 MHz DDR (1.5 Gbps/lane). camss needs this as V4L2_CID_LINK_FREQ to
+ * compute the CSIPHY settle count; without the control it refuses to stream
+ * ("Cannot get CSI2 transmitter's link frequency").
  *
  * Do NOT try to cross-check this against Android's Settlecount: that number is
  * a per-sensor constant out of the closed sensor-lib, not something camss's
@@ -68,7 +70,7 @@
  * pure coincidence — for the front SC820CS the same formula gives 31 against
  * Android's 40. camss computes its own settle and only needs the link rate.
  */
-#define SC1320CS_LINK_FREQ		600000000LL
+#define SC1320CS_LINK_FREQ		750000000LL
 
 static const s64 sc1320cs_link_freqs[] = { SC1320CS_LINK_FREQ };
 
@@ -401,12 +403,12 @@ static const struct cci_reg_sequence sc1320cs_mode_4160x3120[] = {
 	{ CCI_REG8(0x5901), 0x00 },
 	{ CCI_REG8(0x301f), 0x00 },
 	{ CCI_REG8(0x326d), 0x00 },
-	{ CCI_REG8(0x320e), 0x19 },
-	{ CCI_REG8(0x320f), 0x04 },
+	{ CCI_REG8(0x320e), 0x0c },
+	{ CCI_REG8(0x320f), 0xec },
 	{ CCI_REG8(0x3e20), 0x00 },
-	{ CCI_REG8(0x3e00), 0x03 },
-	{ CCI_REG8(0x3e01), 0x1f },
-	{ CCI_REG8(0x3e02), 0xe0 },
+	{ CCI_REG8(0x3e00), 0x00 },
+	{ CCI_REG8(0x3e01), 0x3e },
+	{ CCI_REG8(0x3e02), 0x80 },
 	{ CCI_REG8(0x3e09), 0x0f },
 	{ CCI_REG8(0x3e07), 0x80 },
 	{ CCI_REG8(0x301f), 0x00 },
@@ -518,8 +520,8 @@ static const struct v4l2_subdev_ops sc1320cs_subdev_ops = {
 	.pad = &sc1320cs_pad_ops,
 };
 
-/* Mode timing (from sc1320cs_mode_4160x3120): VTS 0x1904, HTS 0x04e2. */
-#define SC1320CS_VTS_DEF	6404
+/* Mode timing (from sc1320cs_mode_4160x3120): VTS 0x0cec, HTS 0x04e2. */
+#define SC1320CS_VTS_DEF	3308
 #define SC1320CS_HBLANK		1250
 #define SC1320CS_VBLANK_MIN	32
 #define SC1320CS_VBLANK_MAX	0xffff

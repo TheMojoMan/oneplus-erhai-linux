@@ -28,7 +28,7 @@
  * Ground truth: captures/camera-bringup-2026-07-11/CAMERA-GROUNDTRUTH.md +
  * erhai_camera_overlay_common_evb.dtsi (qcom,cam-sensor1):
  *  front: GENI qupv3_se9 i2c@884000, slave 7-bit 0x10, CSIPHY5, MCLK
- *  cambistmclkcc MCLK4 (gpio93, 19.2MHz), reset tlmm gpio7, vana L16B 2.8V /
+ *  cambistmclkcc MCLK4 (gpio93, 24MHz), reset tlmm gpio7, vana L16B 2.8V /
  *  vio L4B 1.8V / vdig L11B 1.2V (no AF rail on front). CSID2 DPHY 736 Mbps,
  *  settle 40; 3264x2448 @30.
  */
@@ -53,21 +53,23 @@
 #define SC820CS_REG_SW_RESET		CCI_REG8(0x0103)
 #define SC820CS_REG_STREAM		CCI_REG8(0x0100)
 
-#define SC820CS_MCLK_RATE		19200000UL
+#define SC820CS_MCLK_RATE		24000000UL
 
 #define SC820CS_DATA_LANES		4
 #define SC820CS_RAW10_BPP		10
 
 /*
- * Android CAM_START_PHYDEV for PHY-5: Datarate 736000000 per lane, so the DDR
- * link clock is half of it. camss needs this as V4L2_CID_LINK_FREQ to compute
- * the CSIPHY settle count; without the control it refuses to stream.
+ * Android CAM_START_PHYDEV for PHY-5: Datarate 736000000 per lane at the
+ * 19.2 MHz MCLK, so the DDR link clock is half of it. The 30 fps mode runs
+ * the same PLL at 24 MHz, i.e. 1.25x -> 460 MHz DDR (920 Mbps/lane). camss
+ * needs this as V4L2_CID_LINK_FREQ to compute the CSIPHY settle count; without
+ * the control it refuses to stream.
  *
  * (Do NOT cross-check against Android's Settlecount 40 — that is a per-sensor
  * constant from the closed sensor-lib, not something csiphy_settle_cnt_calc()
  * reproduces. camss computes its own settle from this link rate.)
  */
-#define SC820CS_LINK_FREQ		368000000LL
+#define SC820CS_LINK_FREQ		460000000LL
 
 static const s64 sc820cs_link_freqs[] = { SC820CS_LINK_FREQ };
 
@@ -368,11 +370,11 @@ static const struct cci_reg_sequence sc820cs_mode_3264x2448[] = {
 	{ CCI_REG8(0x5901), 0x00 },
 	{ CCI_REG8(0x301f), 0x00 },
 	{ CCI_REG8(0x326d), 0x00 },
-	{ CCI_REG8(0x320e), 0x0c },
-	{ CCI_REG8(0x320f), 0x38 },
+	{ CCI_REG8(0x320e), 0x0a },
+	{ CCI_REG8(0x320f), 0x1a },
 	{ CCI_REG8(0x3e20), 0x00 },
-	{ CCI_REG8(0x3e00), 0x01 },
-	{ CCI_REG8(0x3e01), 0x86 },
+	{ CCI_REG8(0x3e00), 0x00 },
+	{ CCI_REG8(0x3e01), 0x3e },
 	{ CCI_REG8(0x3e02), 0x80 },
 	{ CCI_REG8(0x3e08), 0x0f },
 	{ CCI_REG8(0x3e07), 0x80 },
@@ -486,7 +488,8 @@ static const struct v4l2_subdev_ops sc820cs_subdev_ops = {
 };
 
 /*
- * Mode timing from sc820cs_mode_3264x2448: VTS 0x320e/0f = 0x0c38 = 3128. HTS
+ * Mode timing from sc820cs_mode_3264x2448: VTS 0x320e/0f = 0x0a1a = 2586 at
+ * the 24 MHz MCLK (30 fps). HTS
  * (0x320c) is not in the captured table — the sensor keeps its power-on line
  * length — so HBLANK is advertised at a nominal fixed value. Exposure/gain are
  * exposed with valid ranges (libcamera's CameraSensor rejects a sensor missing
@@ -495,7 +498,7 @@ static const struct v4l2_subdev_ops sc820cs_subdev_ops = {
  * TODO: wire s_ctrl to SC820CS exposure (0x3e00-02) / gain (0x3e08-09) / VTS
  * (0x320e-0f).
  */
-#define SC820CS_VTS_DEF		3128
+#define SC820CS_VTS_DEF		2586
 #define SC820CS_HBLANK		1000
 #define SC820CS_VBLANK_MIN	32
 #define SC820CS_VBLANK_MAX	0xffff
