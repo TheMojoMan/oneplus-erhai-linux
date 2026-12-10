@@ -444,7 +444,12 @@ static int iris_hfi_gen2_set_level(struct iris_inst *inst, u32 plane)
 		level = inst->fw_caps[LEVEL_H264].value;
 		break;
 	case V4L2_PIX_FMT_AV1:
-		level = inst->fw_caps[LEVEL_AV1].value;
+		/* AV1 carries its level in the sequence header; the
+		 * downstream/WOA driver sends 31 ("auto") instead of a
+		 * concrete V4L2 level.  Sending 6.1 makes the firmware
+		 * reject every stream above 3840x2176, sending 5.1 makes
+		 * it reject some 4K streams. */
+		level = 31;
 		break;
 	}
 
