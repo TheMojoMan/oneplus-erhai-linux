@@ -2064,9 +2064,18 @@ static int output_min_count(struct iris_inst *inst)
 			 * Clients that trust it (V4L2 min_number_of_capture_
 			 * buffers) then recycle surfaces the firmware still
 			 * references: frames come back late or corrupt.  Keep a
-			 * floor that covers the reference set - 32 is what the
-			 * VA-API frontend asks for on AV1. */
-			u32 floor = inst->codec == V4L2_PIX_FMT_AV1 ? 32 : 12;
+			 * floor that covers the reference set.  AV1 above 4K
+			 * uses the DPB depth instead: 32 capture buffers plus
+			 * the 11 internal DPB buffers exhaust the VPU DMA/IOVA
+			 * window at 8K (the 4th DPB allocation fails). */
+			u32 floor = 12;
+
+			if (inst->codec == V4L2_PIX_FMT_AV1) {
+				u64 pixels = (u64)inst->fmt_src->fmt.pix_mp.width *
+					     inst->fmt_src->fmt.pix_mp.height;
+
+				floor = pixels > 4096ULL * 2160 ? 11 : 32;
+			}
 
 			return clamp_t(u32, inst->fw_min_count, floor, 32);
 		} else
