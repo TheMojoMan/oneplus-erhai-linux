@@ -88,6 +88,15 @@
  */
 #define QCA_PERI_TX_TYPE		0x31
 #define QCA_PERI_RX_TYPE		0x34
+
+/*
+ * Time to wait after PeriReset for the async "Peri Patching Completed". The
+ * chip never sends it (btmon shows no frame between PeriReset and the main
+ * firmware download), and 0-1500 ms works as well as the old 3000 ms.
+ */
+static unsigned int erhai_peri_reset_wait_ms = 100;
+module_param(erhai_peri_reset_wait_ms, uint, 0644);
+MODULE_PARM_DESC(erhai_peri_reset_wait_ms, "WCN7880: wait after PeriReset in ms (default: 100)");
 #define QCA_PERI_MARKER_TMEL		0xfff0	/* tmel_peach_20.elf */
 #define QCA_PERI_MARKER_PERI		0xfff1	/* BRAHMA peri patch/NVM */
 #define QCA_PERI_FLAG			0x03	/* buf[6]: log-enabled */
@@ -2478,7 +2487,8 @@ static void qca_peri_reset(struct hci_uart *hu)
 	int ret = qca_peri_xfer(hu, f, sizeof(f));
 
 	qca_peri_check_reply(hu, ret, QCA_PERI_MARKER_PERI, "PeriReset");
-	qca_peri_wait_async(hu, "Peri Patching Completed", QCA_PERI_DL_CMPL_MS);
+	qca_peri_wait_async(hu, "Peri Patching Completed",
+			    READ_ONCE(erhai_peri_reset_wait_ms));
 }
 
 /* Stream the PERI NVM (brhperinv20.bin) on the same FFF0 channel as the patch. */
