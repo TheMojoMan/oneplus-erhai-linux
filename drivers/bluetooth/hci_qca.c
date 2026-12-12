@@ -219,6 +219,9 @@ struct qca_data {
 	u8 peri_rx_buf[QCA_PERI_RX_MAX];
 	int peri_rx_len;
 	bool peri_expecting;
+	/* a type-0x34 frame that arrived while no PERI/TME-L step waited */
+	u8 peri_stray_buf[QCA_PERI_RX_MAX];
+	int peri_stray_len;
 
 	/* For debugging purpose */
 	u64 ibs_sent_wacks;
@@ -1335,40 +1338,92 @@ static const struct h4_recv_pkt qca_recv_pkts[] = {
 };
 
 /*
+ * Copy the bytes of one type-0x34 frame into @buf. The frame is complete once
+ * it holds buf[3] + 4 bytes. Return the number of bytes of @data used, so that
+ * bytes after the frame (the next HCI packet, often in the same UART read)
+ * still reach the H4 parser.
+ */
+static int qca_peri_take(u8 *buf, int *len, const u8 *data, int count,
+			 bool *done)
+{
+	int want, n;
+
+	want = *len < 4 ? 4 : min_t(int, buf[3] + 4, QCA_PERI_RX_MAX);
+	n = min(count, want - *len);
+	if (n > 0) {
+		memcpy(buf + *len, data, n);
+		*len += n;
+	}
+	*done = *len >= 4 && *len >= min_t(int, buf[3] + 4, QCA_PERI_RX_MAX);
+	return max(n, 0);
+}
+
+/*
  * Accumulate a type-0x34 PERI/TME-L event while the bring-up sequence is
  * waiting on one. The PERI channel uses a non-HCI type byte that h4_recv_buf()
- * cannot frame, so it is diverted here. A frame is complete once we have
- * buf[3] + 4 bytes.
+ * cannot frame, so it is diverted here.
  */
-static int qca_peri_recv(struct qca_data *qca, const void *data, int count)
+static int qca_peri_recv(struct qca_data *qca, const u8 *data, int count)
 {
-	int n = min(count, QCA_PERI_RX_MAX - qca->peri_rx_len);
+	bool done;
+	int n = qca_peri_take(qca->peri_rx_buf, &qca->peri_rx_len, data, count,
+			      &done);
 
-	if (n > 0) {
-		memcpy(qca->peri_rx_buf + qca->peri_rx_len, data, n);
-		qca->peri_rx_len += n;
-	}
-
-	if (qca->peri_rx_len >= 4 &&
-	    qca->peri_rx_len >= qca->peri_rx_buf[3] + 4) {
+	if (done) {
 		WRITE_ONCE(qca->peri_expecting, false);
 		complete(&qca->peri_rx_comp);
 	}
+	return n;
+}
 
-	return count;
+/*
+ * A type-0x34 frame nobody waits for (a late reply after a timeout or a NAK).
+ * Log it and drop it instead of letting h4_recv_buf() fail with -EILSEQ.
+ */
+static int qca_peri_stray_recv(struct hci_uart *hu, const u8 *data, int count)
+{
+	struct qca_data *qca = hu->priv;
+	bool done;
+	int n = qca_peri_take(qca->peri_stray_buf, &qca->peri_stray_len, data,
+			      count, &done);
+
+	if (done) {
+		bt_dev_warn(hu->hdev, "QCA-PERI: unclaimed 0x34 frame len=%d: %*ph",
+			    qca->peri_stray_len, min(qca->peri_stray_len, 16),
+			    qca->peri_stray_buf);
+		qca->peri_stray_len = 0;
+	}
+	return n;
 }
 
 static int qca_recv(struct hci_uart *hu, const void *data, int count)
 {
 	struct qca_data *qca = hu->priv;
+	const u8 *p = data;
+	int total = count;
 
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
-	if (READ_ONCE(qca->peri_expecting))
-		return qca_peri_recv(qca, data, count);
+	while (count > 0) {
+		int n;
 
-	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, data, count,
+		if (READ_ONCE(qca->peri_expecting) && !qca->peri_stray_len)
+			n = qca_peri_recv(qca, p, count);
+		else if (qca->peri_stray_len ||
+			 (!qca->rx_skb && p[0] == QCA_PERI_RX_TYPE))
+			n = qca_peri_stray_recv(hu, p, count);
+		else
+			break;
+		if (n <= 0)
+			break;
+		p += n;
+		count -= n;
+	}
+	if (count <= 0)
+		return total;
+
+	qca->rx_skb = h4_recv_buf(hu, qca->rx_skb, p, count,
 				  qca_recv_pkts, ARRAY_SIZE(qca_recv_pkts));
 	if (IS_ERR(qca->rx_skb)) {
 		int err = PTR_ERR(qca->rx_skb);
@@ -1377,7 +1432,7 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 		return err;
 	}
 
-	return count;
+	return total;
 }
 
 static struct sk_buff *qca_dequeue(struct hci_uart *hu)
@@ -2211,8 +2266,9 @@ static int qca_tmel_download_stream(struct hci_uart *hu, const char *what,
 			if (st != 0) {
 				WRITE_ONCE(qca->peri_expecting, false);
 				bt_dev_err(hu->hdev,
-					   "QCA-%s: chunk %d NAK status=%#x",
-					   what, idx, st);
+					   "QCA-%s: chunk %d NAK status=%#x reply len=%d: %*ph",
+					   what, idx, st, qca->peri_rx_len,
+					   min(qca->peri_rx_len, 16), qca->peri_rx_buf);
 				return -EIO;
 			}
 			got_cmpl = true;
