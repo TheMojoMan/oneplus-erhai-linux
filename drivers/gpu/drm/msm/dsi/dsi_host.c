@@ -1103,6 +1103,11 @@ static void dsi_timing_setup(struct msm_dsi_host *msm_host, bool is_bonded_dsi)
 		dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS,
 			DSI_ACTIVE_VSYNC_VPOS_START(vs_start) |
 			DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
+
+		/* The video timing takes effect once it is flushed */
+		if (msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
+					     MSM_DSI_6G_VER_MINOR_V2_9_0))
+			dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
 	} else {		/* command mode */
 		if (msm_host->dsc)
 			dsi_update_dsc_timing(msm_host, true);
@@ -2693,10 +2698,16 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 void msm_dsi_host_seamless_timing(struct mipi_dsi_host *host, bool is_bonded_dsi)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	bool latch = msm_dsi_host_version_geq(msm_host, MSM_DSI_VER_MAJOR_6G,
+					      MSM_DSI_6G_VER_MINOR_V2_9_0);
 
 	mutex_lock(&msm_host->dev_mutex);
-	if (msm_host->power_on && msm_host->mode)
+	if (msm_host->power_on && msm_host->mode) {
+		/* On a running video link, switch the timing at the end of a frame */
+		if (latch && (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+			dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 1);
 		dsi_timing_setup(msm_host, is_bonded_dsi);
+	}
 	mutex_unlock(&msm_host->dev_mutex);
 }
 
