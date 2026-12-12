@@ -461,6 +461,7 @@ struct cps_wls_chip {
 	bool i2c_ready;
 	bool init_done;
 	bool removed;		/* remove() ran: async paths must bail out */
+	bool irq_disabled;	/* disabled across system sleep */
 	bool charging;
 	bool led_on;
 	bool fw_update_warned;
@@ -2436,6 +2437,10 @@ static int cps8601_pm_resume(struct device *dev)
 	if (chip) {
 		chip->i2c_ready = true;
 		cps_set_hw_state(chip, chip->charging);
+		if (chip->irq_disabled) {
+			chip->irq_disabled = false;
+			enable_irq(chip->cps_wls_irq);
+		}
 	}
 	return 0;
 }
@@ -2445,6 +2450,17 @@ static int cps8601_pm_suspend(struct device *dev)
 	struct cps_wls_chip *chip = dev_get_drvdata(dev);
 
 	if (chip) {
+		/*
+		 * The threaded handler talks to the chip over I2C.  An edge right
+		 * after resume_noirq would run it before the I2C controller is
+		 * runtime-enabled again, fail with -EACCES and leave the interrupt
+		 * flag set.  Keep the line disabled until .resume; an edge seen
+		 * meanwhile is replayed by enable_irq().
+		 */
+		if (chip->init_done && chip->cps_wls_irq > 0) {
+			disable_irq(chip->cps_wls_irq);
+			chip->irq_disabled = true;
+		}
 		chip->i2c_ready = false;
 		chip->charge_allow = 0;
 		chip->charging = false;
