@@ -405,10 +405,12 @@ static int iris_hfi_gen2_handle_output_buffer(struct iris_inst *inst,
 	 * ffmpeg's v4l2m2m wrapper counts them as decoded frames.  Keep such a
 	 * buffer in the firmware instead: nothing about it changed, and the
 	 * client only ever sees real pictures.  Drain time (state is not
-	 * STREAMING, or the firmware flags the last buffer) still returns them so
-	 * the client can complete its own drain. */
+	 * STREAMING, or the firmware flags the last buffer of a drain or of a
+	 * resolution change) still returns them so the client can complete its
+	 * own drain or source change. */
 	if (!buf->data_size && inst->state == IRIS_INST_STREAMING &&
-	    !(hfi_buffer->flags & HFI_BUF_FW_FLAG_LAST))
+	    !(inst->sub_state & (IRIS_INST_SUB_DRC | IRIS_INST_SUB_DRAIN)) &&
+	    !(hfi_buffer->flags & (HFI_BUF_FW_FLAG_LAST | HFI_BUF_FW_FLAG_PSC_LAST)))
 		return iris_queue_buffer(inst, buf);
 
 	buf->timestamp = hfi_buffer->timestamp;
