@@ -145,6 +145,9 @@ struct cci {
 	const struct cci_data *data;
 	struct clk_bulk_data *clocks;
 	int nclocks;
+	struct icc_path *icc_ahb;
+	struct icc_path *icc_mnoc[2];
+	void __iomem *cpas_top;
 	/*
 	 * erhai: true only once the full path ran (cci_reset + pm_runtime_enable
 	 * + i2c_add_adapter). The deferred path (erhai_cci_csr=0) returns early
@@ -498,6 +501,49 @@ static void cci_disable_clocks(struct cci *cci)
 	clk_bulk_disable_unprepare(cci->nclocks, cci->clocks);
 }
 
+static int __maybe_unused cci_icc_enable(struct cci *cci)
+{
+	int i, ret;
+
+	ret = icc_enable(cci->icc_ahb);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(cci->icc_mnoc); i++) {
+		ret = icc_enable(cci->icc_mnoc[i]);
+		if (ret) {
+			while (--i >= 0)
+				icc_disable(cci->icc_mnoc[i]);
+			icc_disable(cci->icc_ahb);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void cci_icc_disable(struct cci *cci)
+{
+	int i;
+
+	for (i = ARRAY_SIZE(cci->icc_mnoc) - 1; i >= 0; i--)
+		icc_disable(cci->icc_mnoc[i]);
+	icc_disable(cci->icc_ahb);
+}
+
+static void cci_cpas_wakeup(struct cci *cci)
+{
+	u32 qstat = 0;
+
+	if (!cci->cpas_top)
+		return;
+
+	writel(0xFFFFFFFF, cci->cpas_top + 0x1C);
+	writel(0x1, cci->cpas_top + 0x5C);
+	readl_poll_timeout(cci->cpas_top + 0x60, qstat, (qstat & BIT(0)),
+			   10, 10000);
+}
+
 static int __maybe_unused cci_suspend_runtime(struct device *dev)
 {
 	struct cci *cci = dev_get_drvdata(dev);
@@ -515,12 +561,59 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
 	if (ret)
 		return ret;
 
-	cci_init(cci);
+	if (cci->cpas_top) {
+		cci_cpas_wakeup(cci);
+		ret = cci_reset(cci);
+		if (ret) {
+			cci_disable_clocks(cci);
+			return ret;
+		}
+	} else {
+		cci_init(cci);
+	}
+
+	return 0;
+}
+
+static int __maybe_unused cci_suspend(struct device *dev)
+{
+	struct cci *cci = dev_get_drvdata(dev);
+	int ret;
+
+	if (!cci->probed_full)
+		return 0;
+
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)
+		return ret;
+
+	cci_icc_disable(cci);
+	return 0;
+}
+
+static int __maybe_unused cci_resume(struct device *dev)
+{
+	struct cci *cci = dev_get_drvdata(dev);
+	int ret;
+
+	if (!cci->probed_full)
+		return 0;
+
+	ret = cci_icc_enable(cci);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret) {
+		cci_icc_disable(cci);
+		return ret;
+	}
+
 	return 0;
 }
 
 static const struct dev_pm_ops qcom_cci_pm = {
-	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	SET_SYSTEM_SLEEP_PM_OPS(cci_suspend, cci_resume)
 	SET_RUNTIME_PM_OPS(cci_suspend_runtime, cci_resume_runtime, NULL)
 };
 
@@ -633,9 +726,12 @@ static int cci_probe(struct platform_device *pdev)
 	{
 		struct icc_path *ahb = devm_of_icc_get(dev, "ahb");
 
-		if (IS_ERR(ahb))
-			return dev_err_probe(dev, PTR_ERR(ahb),
-					     "failed to get 'ahb' interconnect\n");
+		if (IS_ERR(ahb)) {
+			ret = dev_err_probe(dev, PTR_ERR(ahb),
+					    "failed to get 'ahb' interconnect\n");
+			goto disable_clocks;
+		}
+		cci->icc_ahb = ahb;
 		if (ahb) {
 			ret = icc_set_bw(ahb, 76800, 300000);
 			if (ret < 0) {
@@ -664,10 +760,13 @@ static int cci_probe(struct platform_device *pdev)
 		for (mi = 0; mi < ARRAY_SIZE(mnoc_names); mi++) {
 			struct icc_path *p = devm_of_icc_get(dev, mnoc_names[mi]);
 
-			if (IS_ERR(p))
-				return dev_err_probe(dev, PTR_ERR(p),
-					"failed to get '%s' interconnect\n",
-					mnoc_names[mi]);
+			if (IS_ERR(p)) {
+				ret = dev_err_probe(dev, PTR_ERR(p),
+						    "failed to get '%s' interconnect\n",
+						    mnoc_names[mi]);
+				goto disable_clocks;
+			}
+			cci->icc_mnoc[mi] = p;
 			if (!p)
 				continue;
 			ret = icc_set_bw(p, 0, 3000000);
@@ -688,6 +787,7 @@ static int cci_probe(struct platform_device *pdev)
 		 * pm_runtime yet, so cci_remove leaves the clocks alone.
 		 */
 		cci_disable_clocks(cci);
+		cci_icc_disable(cci);
 		return 0;
 	}
 
@@ -702,21 +802,16 @@ static int cci_probe(struct platform_device *pdev)
 	 */
 	{
 		struct resource *r2 = platform_get_resource(pdev, IORESOURCE_MEM, 1);
-		void __iomem *cpas_top = NULL;
-		u32 qstat = 0;
 
 		if (r2)
-			cpas_top = devm_ioremap(dev, r2->start, resource_size(r2));
-		if (!cpas_top) {
+			cci->cpas_top = devm_ioremap(dev, r2->start, resource_size(r2));
+		if (!cci->cpas_top) {
 			dev_err(dev, "no/failed CPAS-TOP reg[1] map\n");
 			ret = -ENOMEM;
 			goto disable_clocks;
 		}
 
-		writel(0xFFFFFFFF, cpas_top + 0x1C);
-		writel(0x1, cpas_top + 0x5C);
-		readl_poll_timeout(cpas_top + 0x60, qstat, (qstat & BIT(0)),
-				   10, 10000);
+		cci_cpas_wakeup(cci);
 	}
 
 	ret = cci_reset(cci);
@@ -751,6 +846,7 @@ error_i2c:
 	}
 disable_clocks:
 	cci_disable_clocks(cci);
+	cci_icc_disable(cci);
 
 	return ret;
 }
