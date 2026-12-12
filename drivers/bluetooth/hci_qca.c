@@ -223,6 +223,11 @@ struct qca_data {
 	/* a type-0x34 frame that arrived while no PERI/TME-L step waited */
 	u8 peri_stray_buf[QCA_PERI_RX_MAX];
 	int peri_stray_len;
+	/* bytes received while both ends change baud rate (garbage) */
+	bool peri_baud_switch;
+	u8 peri_baud_junk[16];
+	int peri_baud_junk_len;
+	int peri_baud_junk_total;
 
 	/* For debugging purpose */
 	u64 ibs_sent_wacks;
@@ -1411,6 +1416,23 @@ static int qca_recv(struct hci_uart *hu, const void *data, int count)
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
+	/*
+	 * Between SetPeriBaudRate and the host switch the chip may already talk
+	 * at 8 Mbaud while the host still samples at 115200: what arrives is
+	 * line noise, not a frame. Keep a sample for the log and drop it.
+	 */
+	if (READ_ONCE(qca->peri_baud_switch)) {
+		int n = min_t(int, count, (int)sizeof(qca->peri_baud_junk) -
+					  qca->peri_baud_junk_len);
+
+		if (n > 0) {
+			memcpy(qca->peri_baud_junk + qca->peri_baud_junk_len, p, n);
+			qca->peri_baud_junk_len += n;
+		}
+		qca->peri_baud_junk_total += count;
+		return total;
+	}
+
 	while (count > 0) {
 		int n;
 
@@ -2194,15 +2216,34 @@ static void qca_peri_set_baud(struct hci_uart *hu)
 		0x02, 0x02, 0x15,
 	};
 
+	struct qca_data *qca = hu->priv;
+
 	/* false == "un-flow" cleared == turn HW CRTSCTS on */
 	hci_uart_set_flow_control(hu, false);
 
 	serdev_device_write_flush(hu->serdev);
 	serdev_device_write(hu->serdev, frame, sizeof(frame), CMD_TRANS_TIMEOUT);
+	serdev_device_wait_until_sent(hu->serdev, CMD_TRANS_TIMEOUT);
+
+	qca->peri_baud_junk_len = 0;
+	qca->peri_baud_junk_total = 0;
+	WRITE_ONCE(qca->peri_baud_switch, true);
 	msleep(20);
 
 	host_set_baudrate(hu, 8000000);
 	msleep(20);
+	WRITE_ONCE(qca->peri_baud_switch, false);
+
+	/* a frame cut by the switch must not prefix the next 8M frame */
+	kfree_skb(qca->rx_skb);
+	qca->rx_skb = NULL;
+	qca->peri_stray_len = 0;
+
+	if (qca->peri_baud_junk_total)
+		bt_dev_info(hu->hdev,
+			    "QCA-PERI: dropped %d bytes during the baud switch: %*ph",
+			    qca->peri_baud_junk_total, qca->peri_baud_junk_len,
+			    qca->peri_baud_junk);
 }
 
 /* ActivateSS (marker 0xFFF1): frame 31 00 F1 FF 03 00 01 <act>. */
