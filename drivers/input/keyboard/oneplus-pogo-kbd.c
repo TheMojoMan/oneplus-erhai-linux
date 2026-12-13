@@ -233,6 +233,9 @@ struct pogo_kbd {
 	struct input_dev *tp;
 	u8 old_keys[POGO_KEY_REPORT_LEN];
 	u8 old_media[POGO_MEDIA_REPORT_LEN];
+	u16 media_reported[2];	/* keycode emitted at press, per media slot */
+	u16 key_reported[256];	/* keycode emitted at press, per scancode */
+	bool fn_held;		/* magnifier key held: Fn modifier active */
 	char kbd_name[64];
 	char tp_name[64];
 };
@@ -267,7 +270,12 @@ static const struct {
 	{ 0x0e2, KEY_MUTE },
 	{ 0x0ea, KEY_VOLUMEDOWN },
 	{ 0x0e9, KEY_VOLUMEUP },
-	{ 0x224, KEY_BACK },
+	/*
+	 * The Esc key travels on the consumer path, not in the boot report:
+	 * measured on the Pad 3, pressing Esc emits usage 0x224.  The vendor
+	 * table calls it "back", but on this keyboard it is the Escape key.
+	 */
+	{ 0x224, KEY_ESC },
 	{ 0x38e, KEY_SCREENLOCK },
 	{ 0x390, KEY_KBD_LAYOUT_NEXT },
 	{ 0x391, KEY_MICMUTE },
@@ -284,6 +292,48 @@ static const struct {
 	{ 0x244, KEY_APPSELECT },
 	{ 0x2fa, KEY_ASSISTANT },
 	{ 0x1d0, KEY_FN },
+};
+
+/*
+ * The magnifier/Search key is consumed by the driver and used as the Fn
+ * modifier.  It arrives on the general-key path as HID scancode 114 (usage
+ * 0x72), which pogo_keycode maps to KEY_F23; that keycode must not leak to
+ * userspace.
+ */
+#define POGO_FN_SCANCODE	114
+
+/* Fn + media key -> F1..F12, in physical top-row order, left to right */
+static const struct {
+	u16 usage;
+	u16 keycode;
+} pogo_fn_media_keys[] = {
+	{ 0x070, KEY_F1 },	/* brightness down */
+	{ 0x06f, KEY_F2 },	/* brightness up */
+	{ 0x391, KEY_F3 },	/* microphone */
+	{ 0x392, KEY_F4 },	/* touchpad toggle */
+	{ 0x390, KEY_F5 },	/* keyboard layout */
+	{ 0x38e, KEY_F6 },	/* lock */
+	{ 0x0b6, KEY_F7 },	/* rewind */
+	{ 0x0cd, KEY_F8 },	/* play/pause */
+	{ 0x0b5, KEY_F9 },	/* forward */
+	{ 0x0e2, KEY_F10 },	/* mute */
+	{ 0x0ea, KEY_F11 },	/* volume down */
+	{ 0x0e9, KEY_F12 },	/* volume up */
+};
+
+/*
+ * Fn + top-row keys that the MCU sends on the general-key path instead of
+ * the consumer path: F13 (mic), F17 (touchpad toggle), PrintScreen
+ * (keyboard layout) and F24 (lock).  With Fn held they yield F3..F6.
+ */
+static const struct {
+	u16 scancode;
+	u16 keycode;
+} pogo_fn_scancodes[] = {
+	{ 0x68, KEY_F3 },
+	{ 0x6c, KEY_F4 },
+	{ 0x46, KEY_F5 },
+	{ 0x73, KEY_F6 },
 };
 
 /* ------------------------------------------------------------------------ */
@@ -483,6 +533,19 @@ static int pogo_set_leds(struct pogo_kbd *kb)
 /* ------------------------------------------------------------------------ */
 /* input reporting (input_lock held)                                        */
 
+/* resolve a general-key-path scancode to a keycode, honouring Fn */
+static u16 pogo_scancode_keycode(struct pogo_kbd *kb, u8 sc)
+{
+	int i;
+
+	if (kb->fn_held)
+		for (i = 0; i < ARRAY_SIZE(pogo_fn_scancodes); i++)
+			if (pogo_fn_scancodes[i].scancode == sc)
+				return pogo_fn_scancodes[i].keycode;
+
+	return pogo_keycode[sc];
+}
+
 static void pogo_report_keys(struct pogo_kbd *kb, const u8 *rep)
 {
 	struct input_dev *input = kb->kbd;
@@ -491,29 +554,60 @@ static void pogo_report_keys(struct pogo_kbd *kb, const u8 *rep)
 	for (i = 0; i < 8; i++)
 		input_report_key(input, pogo_keycode[i + 224], (rep[0] >> i) & 1);
 
+	/*
+	 * Settle the Fn state before resolving this report's keys: the
+	 * magnifier and the combo key can arrive in the same report.
+	 */
+	if (memchr(rep + 2, POGO_FN_SCANCODE, 6))
+		kb->fn_held = true;
+	else if (memchr(kb->old_keys + 2, POGO_FN_SCANCODE, 6))
+		kb->fn_held = false;
+
 	for (i = 2; i < POGO_KEY_REPORT_LEN; i++) {
 		u8 old = kb->old_keys[i], new = rep[i];
+		u16 code;
 
 		if (old > 3 && !memchr(rep + 2, old, 6)) {
-			if (pogo_keycode[old])
-				input_report_key(input, pogo_keycode[old], 0);
+			if (old == POGO_FN_SCANCODE)
+				continue;	/* Fn modifier, silent */
+			/*
+			 * Release the keycode that was emitted at press time:
+			 * Fn may have changed while the key was held.
+			 */
+			code = kb->key_reported[old];
+			if (!code)
+				code = pogo_keycode[old];
+			if (code)
+				input_report_key(input, code, 0);
 			else
 				dev_dbg(kb->dev, "unknown scancode %#x released\n", old);
+			kb->key_reported[old] = 0;
 		}
 		if (new > 3 && !memchr(kb->old_keys + 2, new, 6)) {
-			if (pogo_keycode[new])
-				input_report_key(input, pogo_keycode[new], 1);
-			else
+			if (new == POGO_FN_SCANCODE)
+				continue;	/* Fn modifier, silent */
+			code = pogo_scancode_keycode(kb, new);
+			if (code) {
+				input_report_key(input, code, 1);
+				kb->key_reported[new] = code;
+			} else {
 				dev_dbg(kb->dev, "unknown scancode %#x pressed\n", new);
+			}
 		}
 	}
 	input_sync(input);
 	memcpy(kb->old_keys, rep, POGO_KEY_REPORT_LEN);
 }
 
-static int pogo_media_keycode(u16 usage)
+/* resolve a consumer usage to a keycode, honouring Fn */
+static u16 pogo_media_keycode(struct pogo_kbd *kb, u16 usage)
 {
 	int i;
+
+	if (kb->fn_held)
+		for (i = 0; i < ARRAY_SIZE(pogo_fn_media_keys); i++)
+			if (pogo_fn_media_keys[i].usage == usage)
+				return pogo_fn_media_keys[i].keycode;
 
 	for (i = 0; i < ARRAY_SIZE(pogo_media_keys); i++)
 		if (pogo_media_keys[i].usage == usage)
@@ -535,19 +629,25 @@ static void pogo_report_media(struct pogo_kbd *kb, const u8 *rep)
 	for (i = 0; i < POGO_MEDIA_REPORT_LEN; i += 2) {
 		u16 old = get_unaligned_le16(kb->old_media + i);
 		u16 new = get_unaligned_le16(rep + i);
-		int code;
+		u16 code;
 
 		if (old && !pogo_media_has(rep, old)) {
-			code = pogo_media_keycode(old);
+			/* release the keycode emitted at press time */
+			code = kb->media_reported[i / 2];
+			if (!code)
+				code = pogo_media_keycode(kb, old);
 			if (code)
 				input_report_key(input, code, 0);
+			kb->media_reported[i / 2] = 0;
 		}
 		if (new && !pogo_media_has(kb->old_media, new)) {
-			code = pogo_media_keycode(new);
-			if (code)
+			code = pogo_media_keycode(kb, new);
+			if (code) {
 				input_report_key(input, code, 1);
-			else
+				kb->media_reported[i / 2] = code;
+			} else {
 				dev_dbg(kb->dev, "unknown consumer usage %#x\n", new);
+			}
 		}
 	}
 	input_sync(input);
@@ -677,6 +777,10 @@ static int pogo_register_inputs(struct pogo_kbd *kb)
 			__set_bit(pogo_keycode[i], kbd->keybit);
 	for (i = 0; i < ARRAY_SIZE(pogo_media_keys); i++)
 		__set_bit(pogo_media_keys[i].keycode, kbd->keybit);
+	for (i = 0; i < ARRAY_SIZE(pogo_fn_media_keys); i++)
+		__set_bit(pogo_fn_media_keys[i].keycode, kbd->keybit);
+	for (i = 0; i < ARRAY_SIZE(pogo_fn_scancodes); i++)
+		__set_bit(pogo_fn_scancodes[i].keycode, kbd->keybit);
 
 	tp->name = kb->tp_name;
 	tp->phys = "pogo/input1";
