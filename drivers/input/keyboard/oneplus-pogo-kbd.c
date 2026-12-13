@@ -403,7 +403,8 @@ static int pogo_xfer(struct pogo_kbd *kb, u8 cmd, const u8 *payload, u8 len,
 			continue;
 		}
 		if (!echoed) {
-			dev_dbg(kb->dev, "cmd 0x%02x: no echo\n", cmd);
+			dev_info(kb->dev, "cmd 0x%02x: no echo (write ret %d/%u)\n",
+				 cmd, ret, frame_len);
 			ret = -EIO;
 			continue;
 		}
@@ -641,7 +642,11 @@ static int pogo_register_inputs(struct pogo_kbd *kb)
 	if (kb->brand >= 1 && kb->brand <= kb->hw->num_names)
 		name = kb->hw->names[kb->brand - 1];
 	snprintf(kb->kbd_name, sizeof(kb->kbd_name), "%s", name);
-	snprintf(kb->tp_name, sizeof(kb->tp_name), "%s Touchpad", name);
+	if (kb->hw == &pogo_erhai_hw)
+		snprintf(kb->tp_name, sizeof(kb->tp_name),
+			 "OnePlus Pad 3 Touchpad");
+	else
+		snprintf(kb->tp_name, sizeof(kb->tp_name), "%s Touchpad", name);
 
 	kbd = input_allocate_device();
 	tp = input_allocate_device();
@@ -794,10 +799,21 @@ static void pogo_handle_frame(struct pogo_kbd *kb, const u8 *f, unsigned int n)
 
 	if (src == OWB_ADDR_PAD) {
 		/* compare the complete framed body, including payload and CRC */
-		if (READ_ONCE(kb->tx_pending) && cmd == kb->tx_cmd &&
-		    n == kb->tx_expect_len &&
-		    !memcmp(f, kb->tx_expect, kb->tx_expect_len))
-			complete(&kb->echo_done);
+		if (READ_ONCE(kb->tx_pending) && cmd == kb->tx_cmd) {
+			if (n == kb->tx_expect_len &&
+			    !memcmp(f, kb->tx_expect, kb->tx_expect_len)) {
+				complete(&kb->echo_done);
+			} else {
+				dev_info(kb->dev,
+					 "echo mismatch: n %u expected %u, cmd %02x\n",
+					 n, kb->tx_expect_len, cmd);
+				print_hex_dump(KERN_INFO, "echo rx: ", DUMP_PREFIX_NONE,
+					       32, 1, f, n, false);
+				print_hex_dump(KERN_INFO, "echo tx: ", DUMP_PREFIX_NONE,
+					       32, 1, kb->tx_expect,
+					       kb->tx_expect_len, false);
+			}
+		}
 		return;
 	}
 	if (src != OWB_ADDR_KBD)
