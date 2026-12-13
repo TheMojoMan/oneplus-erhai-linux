@@ -42,7 +42,6 @@ struct iris_surface_fence {
 	struct dma_fence	fence;
 	struct list_head	node;
 	struct rcu_head		rcu;
-	struct dma_buf		*dmabuf;
 	u64			token;
 	spinlock_t		lock;
 };
@@ -73,7 +72,6 @@ iris_sf_release(struct dma_fence *fence)
 	struct iris_surface_fence *sf;
 
 	sf = container_of(fence, struct iris_surface_fence, fence);
-	dma_buf_put(sf->dmabuf);
 	kfree_rcu(sf, rcu);
 }
 
@@ -118,7 +116,6 @@ iris_surface_fence_attach(struct iris_core *core, int dmabuf_fd, u64 token)
 		goto err_buf;
 	}
 
-	sf->dmabuf = dmabuf;
 	sf->token = token;
 	spin_lock_init(&sf->lock);
 	dma_fence_init(&sf->fence, &iris_sf_ops, &sf->lock,
@@ -144,6 +141,14 @@ iris_surface_fence_attach(struct iris_core *core, int dmabuf_fd, u64 token)
 	if (ret)
 		goto err_unlist;
 
+	/*
+	 * The fence must not hold a reference on the buffer: the buffer's
+	 * reservation object keeps the fence, also after it is signalled, until
+	 * a later write fence replaces it or the buffer is freed. A buffer
+	 * reference in the fence closes a cycle, and every buffer that ever had
+	 * a surface fence then leaks together with its fence.
+	 */
+	dma_buf_put(dmabuf);
 	return 0;
 
 err_unlist:
@@ -152,7 +157,6 @@ err_unlist:
 	mutex_unlock(&core->surface_fence_lock);
 err_fence:
 	dma_fence_put(&sf->fence);
-	return ret;
 err_buf:
 	dma_buf_put(dmabuf);
 	return ret;
