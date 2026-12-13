@@ -7,8 +7,9 @@
  * TX.  The host TX is gated onto the wire by a PMIC GPIO which is only
  * asserted while a frame is being sent; every host frame is therefore
  * echoed back on RX.  A separate GPIO reports keyboard power and wake edges.
- * Erhai keeps its keyboard rail enabled while the driver is bound: measured
- * on the Pad 3, the wake GPIO stays low with the rail off even when clipped.
+ * The rail is pulsed while no keyboard is present: measured on the Pad 3,
+ * the keyboard MCU only starts its plug-in sync stream on a power-on edge
+ * and stays silent when it is re-clipped with the rail already up.
  *
  * Frame format ("one wire bus"):
  *
@@ -94,6 +95,8 @@
 #define POGO_HB_POLL_MS		250
 #define POGO_HB_TIMEOUT_MS	500	/* after the MCU is awake */
 #define POGO_BOOT_TIMEOUT_MS	2000	/* wake handshake grace, as the vendor */
+#define POGO_RAIL_OFF_MS	300	/* rail low time of a probe cycle */
+#define POGO_PROBE_ON_MS	2500	/* rail high window while detached */
 
 #define POGO_TOUCH_FINGERS	5
 #define POGO_TOUCH_REC_LEN	5
@@ -206,6 +209,7 @@ struct pogo_kbd {
 	bool wake_in_progress;
 	bool suspended;
 	unsigned long last_rx;
+	unsigned long rail_on;	/* when the rail was last switched on */
 	u8 brand;
 	const struct pogo_kbd_hw *hw;
 	u8 mac[POGO_MAC_LEN];
@@ -994,6 +998,7 @@ static void pogo_power_on(struct pogo_kbd *kb)
 	kb->powered = true;
 	mutex_unlock(&kb->state_lock);
 	gpiod_set_value_cansleep(kb->power_gpio, 1);
+	kb->rail_on = jiffies;
 	mod_delayed_work(kb->workq, &kb->hb_work,
 			 msecs_to_jiffies(POGO_HB_POLL_MS));
 }
@@ -1052,21 +1057,53 @@ static void pogo_detect_work(struct work_struct *work)
 {
 	struct pogo_kbd *kb = container_of(work, struct pogo_kbd,
 					   detect_work.work);
+	unsigned long deadline;
 
 	if (READ_ONCE(kb->quitting) || READ_ONCE(kb->suspended))
 		return;
 
 	if (!kb->powered) {
 		pogo_power_on(kb);
+		/* return here in POGO_PROBE_ON_MS to start probing */
+		queue_delayed_work(kb->workq, &kb->detect_work,
+				   msecs_to_jiffies(POGO_PROBE_ON_MS));
+		return;
+	}
+
+	if (kb->connected) {
+		pogo_wake_irq_enable(kb, true);
 		return;
 	}
 
 	/*
 	 * Erhai cannot use the other boards' rail-off detect scheme: with the
-	 * rail off, GPIO96 stays low even when the keyboard is clipped on.
-	 * Keep the rail enabled and let the sync stream establish the link.
+	 * rail off GPIO96 stays low even when the keyboard is clipped.  Keep
+	 * probing instead.  The keyboard MCU only starts its plug-in sync
+	 * stream on a power-on edge: measured on the Pad 3, re-clipping with
+	 * the rail held high leaves the MCU silent until the rail is cycled.
 	 */
-	pogo_wake_irq_enable(kb, true);
+	if (!gpiod_get_value_cansleep(kb->power_gpio)) {
+		gpiod_set_value_cansleep(kb->power_gpio, 1);
+		kb->rail_on = jiffies;
+		queue_delayed_work(kb->workq, &kb->detect_work,
+				   msecs_to_jiffies(POGO_PROBE_ON_MS));
+		return;
+	}
+
+	/*
+	 * Leave the rail up long enough for the MCU to boot and announce
+	 * itself; cycling it earlier would abort the sync sequence.
+	 */
+	deadline = kb->rail_on + msecs_to_jiffies(POGO_PROBE_ON_MS);
+	if (time_before(jiffies, deadline)) {
+		queue_delayed_work(kb->workq, &kb->detect_work,
+				   deadline - jiffies);
+		return;
+	}
+
+	gpiod_set_value_cansleep(kb->power_gpio, 0);
+	queue_delayed_work(kb->workq, &kb->detect_work,
+			   msecs_to_jiffies(POGO_RAIL_OFF_MS));
 }
 
 static void pogo_hb_work(struct work_struct *work)
@@ -1088,6 +1125,11 @@ static void pogo_hb_work(struct work_struct *work)
 	    time_after_eq(jiffies, kb->last_rx + msecs_to_jiffies(timeout))) {
 		dev_info(kb->dev, "heartbeat lost\n");
 		pogo_disconnect(kb);
+		/*
+		 * Start the rail probe: a still-clipped MCU gets a fresh
+		 * power-on, and a re-clipped one is picked up within a cycle.
+		 */
+		queue_delayed_work(kb->workq, &kb->detect_work, 0);
 	}
 
 	queue_delayed_work(kb->workq, &kb->hb_work,

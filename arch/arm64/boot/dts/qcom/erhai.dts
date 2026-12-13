@@ -2189,10 +2189,12 @@
  *
  * gpio2/gpio3 = TX/RX (qup_uart8_default above). The three control lines are
  * gpiods on the child: gpio85 power-enable, gpio83 tx-direction-enable (low
- * except while the host transmits), gpio96 keyboard-power/wake edges. On erhai
- * the rail stays enabled while the driver is bound: gpio96 is low with the
- * rail off even when the keyboard is attached, so it cannot detect a clip
- * after a rail-off period. Connection state comes from the OWB sync stream.
+ * except while the host transmits), gpio96 keyboard-power/wake edges. gpio96
+ * is low with the rail off even when the keyboard is attached, so it cannot
+ * detect a clip after a rail-off period; connection state comes from the OWB
+ * sync stream. While detached the driver pulses the rail, because the MCU
+ * only starts talking on a power-on edge (measured: a re-clipped keyboard
+ * stays silent with the rail held high).
  *
  * NOTE: serial@880000 shares its unit-address with the (disabled) i2c8/spi8
  * nodes of the same SE in sm8750.dtsi — that is the normal muxed-SE pattern.
