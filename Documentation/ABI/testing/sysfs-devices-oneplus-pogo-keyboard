@@ -1,0 +1,23 @@
+What:		/sys/bus/serial/devices/<serdev>/attached
+Date:		December 2026
+KernelVersion:	7.4
+Contact:	linux-input@vger.kernel.org
+Description:
+		Reports whether the pogo keyboard MCU link is connected. The value
+		is "1" after valid keyboard frames have registered the keyboard
+		and touchpad input devices, and "0" after heartbeat loss or driver
+		teardown. A CHANGE uevent on the serial device accompanies every
+		transition. A sleeping MCU without valid frames is not reported as
+		an attached keyboard.
+
+What:		/sys/bus/serial/devices/<serdev>/nfc_status
+Date:		December 2026
+KernelVersion:	7.4
+Contact:	linux-input@vger.kernel.org
+Description:
+		Reports the keyboard MCU's NFC proximity detector: "1" when a card
+		or phone is near and "0" otherwise. This is proximity state only,
+		not an ISO-14443 reader interface. The attribute is reset to zero
+		when the keyboard disconnects and is notified with sysfs_notify on
+		every state change. There is no dedicated NFC uevent class;
+		consumers poll the attribute or wait on its sysfs notification.
