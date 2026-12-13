@@ -79,6 +79,7 @@
 /* 0x3A sub commands */
 #define OWB_GEN_SLEEP		0x02
 #define OWB_GEN_BATTERY_STATUS	0x0E
+#define OWB_GEN_TOUCHPAD	0x11	/* touchpad mute, value 1 = muted */
 #define OWB_GEN_BRIGHTNESS	0x1C
 
 /* sync upload sub commands */
@@ -217,12 +218,15 @@ struct pogo_kbd {
 	u8 nfc_status;
 	u32 tp_max_x, tp_max_y;
 	u32 tp_res_x, tp_res_y;
+	bool tp_muted;		/* MCU touchpad mute state, from the sync frames */
+	bool tp_restore;	/* state to restore after Fn + touchpad key */
 
 	struct workqueue_struct *workq;
 	struct delayed_work detect_work;
 	struct delayed_work hb_work;
 	struct work_struct plug_work;
 	struct work_struct led_work;
+	struct work_struct tp_work;
 	bool caps_led;
 	struct led_classdev backlight;
 	u8 brightness;
@@ -260,6 +264,9 @@ static const unsigned char pogo_keycode[256] = {
 	150, 158, 159, 128, 136, 177, 178, 176, 142, 152, 173, 140,  0,  0,  0,  0
 };
 
+/* the touchpad-mute key, on the consumer path */
+#define POGO_USAGE_TOUCHPAD	0x392
+
 /* HID consumer usage -> linux keycode for the function row */
 static const struct {
 	u16 usage;
@@ -279,7 +286,7 @@ static const struct {
 	{ 0x38e, KEY_SCREENLOCK },
 	{ 0x390, KEY_KBD_LAYOUT_NEXT },
 	{ 0x391, KEY_MICMUTE },
-	{ 0x392, KEY_TOUCHPAD_TOGGLE },
+	{ POGO_USAGE_TOUCHPAD, KEY_TOUCHPAD_TOGGLE },
 	{ 0x393, KEY_SEARCH },
 	{ 0x394, KEY_FULL_SCREEN },
 	{ 0x395, KEY_SELECTIVE_SCREENSHOT },
@@ -310,7 +317,7 @@ static const struct {
 	{ 0x070, KEY_F1 },	/* brightness down */
 	{ 0x06f, KEY_F2 },	/* brightness up */
 	{ 0x391, KEY_F3 },	/* microphone */
-	{ 0x392, KEY_F4 },	/* touchpad toggle */
+	{ POGO_USAGE_TOUCHPAD, KEY_F4 },	/* touchpad toggle */
 	{ 0x390, KEY_F5 },	/* keyboard layout */
 	{ 0x38e, KEY_F6 },	/* lock */
 	{ 0x0b6, KEY_F7 },	/* rewind */
@@ -534,6 +541,40 @@ static int pogo_set_leds(struct pogo_kbd *kb)
 			 NULL, 0);
 }
 
+/*
+ * Revert the touchpad mute the MCU applies when the touchpad key is
+ * pressed.  The MCU answers 3b 03 11 01 01 for both states.
+ */
+static int pogo_set_touchpad(struct pogo_kbd *kb, bool muted)
+{
+	const u8 payload[] = { OWB_GEN_TOUCHPAD, 0x01, muted };
+	u8 resp[8];
+	int ret;
+
+	ret = pogo_xfer(kb, OWB_CMD_GENERAL, payload, sizeof(payload),
+			resp, sizeof(resp));
+	if (ret < 0)
+		return ret;
+	if (ret != 5 || resp[0] != OWB_CMD_GENERAL_ACK || resp[1] != 0x03 ||
+	    resp[2] != OWB_GEN_TOUCHPAD || resp[3] != 0x01 || resp[4] != 0x01)
+		return -EPROTO;
+	return 0;
+}
+
+static void pogo_tp_work(struct work_struct *work)
+{
+	struct pogo_kbd *kb = container_of(work, struct pogo_kbd, tp_work);
+	int ret;
+
+	if (READ_ONCE(kb->quitting) || READ_ONCE(kb->suspended) ||
+	    !READ_ONCE(kb->connected))
+		return;
+
+	ret = pogo_set_touchpad(kb, kb->tp_restore);
+	if (ret)
+		dev_warn(kb->dev, "touchpad state restore failed: %d\n", ret);
+}
+
 /* ------------------------------------------------------------------------ */
 /* input reporting (input_lock held)                                        */
 
@@ -645,6 +686,16 @@ static void pogo_report_media(struct pogo_kbd *kb, const u8 *rep)
 			kb->media_reported[i / 2] = 0;
 		}
 		if (new && !pogo_media_has(kb->old_media, new)) {
+			/*
+			 * The MCU mutes its own touchpad when this key is
+			 * pressed, before it reports the key, whether or not
+			 * Fn is held.  With Fn it must only produce F4, so
+			 * revert the mute to the state the MCU last reported.
+			 */
+			if (new == POGO_USAGE_TOUCHPAD && kb->fn_held) {
+				kb->tp_restore = kb->tp_muted;
+				queue_work(kb->workq, &kb->tp_work);
+			}
 			code = pogo_media_keycode(kb, new);
 			if (code) {
 				input_report_key(input, code, 1);
@@ -883,6 +934,9 @@ static void pogo_handle_sync(struct pogo_kbd *kb, const u8 *p, unsigned int len)
 	if (p[0] == OWB_SYNC_PLUG_IN && p[1] == 0x02 && len >= 9) {
 		kb->brand = p[2];
 		memcpy(kb->mac, &p[3], POGO_MAC_LEN);
+		/* the sync frame carries the MCU touchpad mute state */
+		if (len >= 10)
+			kb->tp_muted = !!p[9];
 		/*
 		 * The MCU repeats this frame until the host has talked to it;
 		 * only a plug-in frame after regular heartbeats is a re-plug.
@@ -891,6 +945,8 @@ static void pogo_handle_sync(struct pogo_kbd *kb, const u8 *p, unsigned int len)
 	} else if (p[0] == OWB_SYNC_HEARTBEAT && p[1] == 0x02 && len >= 10) {
 		kb->brand = p[3];
 		memcpy(kb->mac, &p[4], POGO_MAC_LEN);
+		if (len >= 11)
+			kb->tp_muted = !!p[10];
 		kb->hb_seen = true;
 	}
 
@@ -1460,6 +1516,7 @@ static int pogo_probe(struct serdev_device *serdev)
 	INIT_DELAYED_WORK(&kb->hb_work, pogo_hb_work);
 	INIT_WORK(&kb->plug_work, pogo_plug_work);
 	INIT_WORK(&kb->led_work, pogo_led_work);
+	INIT_WORK(&kb->tp_work, pogo_tp_work);
 	serdev_device_set_drvdata(serdev, kb);
 
 	ret = pogo_parse_dt(kb);
@@ -1517,6 +1574,7 @@ err_shutdown:
 	cancel_delayed_work_sync(&kb->hb_work);
 	cancel_work_sync(&kb->plug_work);
 	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
 	if (kb->serdev_opened)
 		serdev_device_close(serdev);
 	pogo_power_off(kb);
@@ -1540,6 +1598,7 @@ static void pogo_remove(struct serdev_device *serdev)
 	cancel_delayed_work_sync(&kb->hb_work);
 	cancel_work_sync(&kb->plug_work);
 	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
 
 	/* stop RX before unplugging the ordered workqueue */
 	serdev_device_close(serdev);
@@ -1549,6 +1608,7 @@ static void pogo_remove(struct serdev_device *serdev)
 
 	/* flush a led_work queued before the inputs went away */
 	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
 	destroy_workqueue(kb->workq);
 }
 
@@ -1562,6 +1622,7 @@ static int pogo_suspend(struct device *dev)
 	cancel_delayed_work_sync(&kb->hb_work);
 	cancel_work_sync(&kb->plug_work);
 	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
 	kb->wake_in_progress = false;
 
 	if (kb->connected)
