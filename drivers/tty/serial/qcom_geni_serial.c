@@ -22,7 +22,6 @@
 #include <linux/panic_notifier.h>
 #include <linux/pm_opp.h>
 #include <linux/platform_device.h>
-#include <linux/pogo_common.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/soc/qcom/geni-se.h>
@@ -109,33 +108,6 @@
 #define DMA_RX_BUF_SIZE		2048
 
 static DEFINE_IDA(port_ida);
-
-static struct pogo_keyboard_operations pogo_keyboard_ops = {
-	.name = "pogo_keyboard_ops",
-};
-
-struct pogo_keyboard_operations *get_pogo_keyboard_operations(void)
-{
-	return &pogo_keyboard_ops;
-}
-EXPORT_SYMBOL_GPL(get_pogo_keyboard_operations);
-
-static bool pogo_keyboard_check(struct uart_port *uport)
-{
-	return pogo_keyboard_ops.check && pogo_keyboard_ops.check(uport);
-}
-
-static void pogo_keyboard_write_state(struct uart_port *uport, int enable)
-{
-	if (pogo_keyboard_ops.write && pogo_keyboard_check(uport))
-		pogo_keyboard_ops.write(NULL, enable);
-}
-
-static void pogo_keyboard_init_state(struct uart_port *uport, int enable)
-{
-	if (pogo_keyboard_ops.init && pogo_keyboard_check(uport))
-		pogo_keyboard_ops.init(uport, enable);
-}
 
 struct qcom_geni_device_data {
 	bool console;
@@ -806,8 +778,6 @@ static void handle_rx_uart(struct uart_port *uport, u32 bytes)
 	struct tty_port *tport = &uport->state->port;
 	int ret;
 
-	if (pogo_keyboard_ops.recv && pogo_keyboard_check(uport))
-		pogo_keyboard_ops.recv(port->rx_buf, bytes);
 	ret = tty_insert_flip_string(tport, port->rx_buf, bytes);
 	if (ret != bytes) {
 		dev_err_ratelimited(uport->dev, "failed to push data (%d < %u)\n",
@@ -872,7 +842,6 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
 	trace_geni_serial_tx_data(uport->dev, tail, xmit_size);
 
 	qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_ON_SEND);
-	pogo_keyboard_write_state(uport, 1);
 
 	qcom_geni_serial_setup_tx(uport, xmit_size);
 
@@ -892,8 +861,6 @@ static void qcom_geni_serial_start_tx_fifo(struct uart_port *uport)
 {
 	unsigned char c;
 	u32 irq_en;
-
-	pogo_keyboard_write_state(uport, 1);
 
 	/*
 	 * Start a new transfer in case the previous command was cancelled and
@@ -1150,7 +1117,6 @@ static void qcom_geni_serial_handle_tx_fifo(struct uart_port *uport,
 	/* All data has been transmitted or command has been cancelled */
 	if (!pending && done) {
 		qcom_geni_serial_stop_tx_fifo(uport);
-		pogo_keyboard_write_state(uport, 0);
 		goto out_write_wakeup;
 	}
 
@@ -1287,7 +1253,6 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 		if (dma_tx_status & TX_DMA_DONE) {
 			qcom_geni_serial_handle_tx_dma(uport);
 			qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_AFTER_SEND);
-			pogo_keyboard_write_state(uport, 0);
 		}
 	} else if (m_irq_status & m_irq_en &
 		   (M_TX_FIFO_WATERMARK_EN | M_CMD_DONE_EN)) {
@@ -1342,8 +1307,6 @@ static int setup_fifos(struct qcom_geni_serial_port *port)
 static void qcom_geni_serial_shutdown(struct uart_port *uport)
 {
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
-
-	pogo_keyboard_init_state(uport, 0);
 
 	/* Atomic console output queues tx_kick without taking the port lock. */
 	WRITE_ONCE(port->tx_kick_enabled, false);
@@ -1458,7 +1421,6 @@ static int qcom_geni_serial_startup(struct uart_port *uport)
 
 	enable_irq(uport->irq);
 	WRITE_ONCE(port->tx_kick_enabled, true);
-	pogo_keyboard_init_state(uport, 1);
 
 	return 0;
 }
