@@ -323,14 +323,18 @@ static const struct {
 
 /*
  * Fn + top-row keys that the MCU sends on the general-key path instead of
- * the consumer path: F13 (mic), F17 (touchpad toggle), PrintScreen
+ * the consumer path: F13 (mic), F16/F17 (touchpad toggle), PrintScreen
  * (keyboard layout) and F24 (lock).  With Fn held they yield F3..F6.
+ * Some firmware spellings send F16 (0x6b) for the touchpad toggle instead
+ * of F17 (0x6c); both map to F4, as in the Bluetooth path of
+ * hid-multitouch.c (mt_oneplus_fn_map).
  */
 static const struct {
 	u16 scancode;
 	u16 keycode;
 } pogo_fn_scancodes[] = {
 	{ 0x68, KEY_F3 },
+	{ 0x6b, KEY_F4 },
 	{ 0x6c, KEY_F4 },
 	{ 0x46, KEY_F5 },
 	{ 0x73, KEY_F6 },
