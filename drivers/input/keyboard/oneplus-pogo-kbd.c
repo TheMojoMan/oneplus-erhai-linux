@@ -94,6 +94,7 @@
 #define POGO_XFER_RETRIES	3
 #define POGO_DETECT_DEBOUNCE_MS	120
 #define POGO_HB_POLL_MS		250
+#define POGO_HB_IDLE_MS		2000	/* detached: nothing to watch, poll slowly */
 #define POGO_HB_TIMEOUT_MS	500	/* after the MCU is awake */
 #define POGO_BOOT_TIMEOUT_MS	2000	/* wake handshake grace, as the vendor */
 #define POGO_RAIL_OFF_MS	300	/* rail low time of a probe cycle */
@@ -1297,7 +1298,8 @@ static void pogo_hb_work(struct work_struct *work)
 	}
 
 	queue_delayed_work(kb->workq, &kb->hb_work,
-			      msecs_to_jiffies(POGO_HB_POLL_MS));
+			      msecs_to_jiffies(kb->connected ?
+					       POGO_HB_POLL_MS : POGO_HB_IDLE_MS));
 }
 
 static void pogo_plug_work(struct work_struct *work)
@@ -1625,8 +1627,24 @@ static int pogo_suspend(struct device *dev)
 	cancel_work_sync(&kb->tp_work);
 	kb->wake_in_progress = false;
 
-	if (kb->connected)
+	if (kb->connected) {
 		pogo_set_sleep(kb, true);
+	} else {
+		/*
+		 * No keyboard: do not keep an absent MCU powered across the
+		 * sleep.  The probe never runs while suspended (detect_work is
+		 * cancelled above), so the rail used to stay high for the whole
+		 * night with nothing attached to it; drop it here and let
+		 * pogo_resume()'s detect_work power it back up (120 ms) on
+		 * wake.  Nothing can be attached unnoticed: erhai has no
+		 * rail-off detect (gpio96 is low without the rail even when
+		 * clipped), the probe is the only attach detector.
+		 */
+		mutex_lock(&kb->state_lock);
+		kb->powered = false;
+		mutex_unlock(&kb->state_lock);
+		gpiod_set_value_cansleep(kb->power_gpio, 0);
+	}
 
 	return 0;
 }
