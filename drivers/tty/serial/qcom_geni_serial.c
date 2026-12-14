@@ -154,6 +154,7 @@ struct qcom_geni_serial_port {
 	bool cts_rts_swap;
 	bool manual_flow;
 	bool tx_kick_enabled;
+	enum geni_se_xfer_mode mode;
 	struct irq_work tx_kick;
 	struct qcom_geni_private_data private_data;
 	const struct qcom_geni_device_data *dev_data;
@@ -1397,7 +1398,7 @@ static int qcom_geni_serial_port_setup(struct uart_port *uport)
 	geni_se_config_packing(&port->se, BITS_PER_BYTE, BYTES_PER_FIFO_WORD,
 			       false, true, true);
 	geni_se_init(&port->se, UART_RX_WM, port->rx_fifo_depth - 2);
-	geni_se_select_mode(&port->se, port->dev_data->mode);
+	geni_se_select_mode(&port->se, port->mode);
 	port->setup = true;
 
 	return 0;
@@ -1861,6 +1862,29 @@ static const struct uart_ops qcom_geni_uart_pops = {
 	.get_mctrl = qcom_geni_serial_get_mctrl,
 };
 
+/*
+ * Some serial engines never raise RX_EOT on an idle line, so their RX DMA
+ * only completes when the full 2048-byte buffer has filled.  Such a port
+ * must run in FIFO mode, where the RX FIFO watermark interrupt delivers
+ * data as it arrives.  Selected with the "qcom,fifo-mode" DT property.
+ */
+static const struct uart_ops qcom_geni_uart_fifo_pops = {
+	.tx_empty = qcom_geni_serial_tx_empty,
+	.stop_tx = qcom_geni_serial_stop_tx_fifo,
+	.start_tx = qcom_geni_serial_start_tx_fifo,
+	.start_rx = qcom_geni_serial_start_rx_fifo,
+	.stop_rx = qcom_geni_serial_stop_rx_fifo,
+	.set_termios = qcom_geni_serial_set_termios,
+	.startup = qcom_geni_serial_startup,
+	.request_port = qcom_geni_serial_request_port,
+	.config_port = qcom_geni_serial_config_port,
+	.shutdown = qcom_geni_serial_shutdown,
+	.flush_buffer = qcom_geni_serial_flush_buffer_fifo,
+	.type = qcom_geni_serial_get_type,
+	.set_mctrl = qcom_geni_serial_set_mctrl,
+	.get_mctrl = qcom_geni_serial_get_mctrl,
+};
+
 static int qcom_geni_serial_panic_notifier(struct notifier_block *nb,
 					   unsigned long action, void *data)
 {
@@ -1915,6 +1939,17 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 
 	uport->dev = &pdev->dev;
 	port->dev_data = data;
+	port->mode = data->mode;
+	/*
+	 * A port whose RX DMA never signals end-of-transfer on an idle line
+	 * must use the interrupt-driven FIFO path instead; see the ops table
+	 * comment above.
+	 */
+	if (!data->console &&
+	    of_property_read_bool(pdev->dev.of_node, "qcom,fifo-mode")) {
+		port->mode = GENI_SE_FIFO;
+		uport->ops = &qcom_geni_uart_fifo_pops;
+	}
 	port->se.dev = &pdev->dev;
 	port->se.wrapper = dev_get_drvdata(pdev->dev.parent);
 

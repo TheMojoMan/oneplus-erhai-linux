@@ -34,6 +34,13 @@ properties:
       - const: qup-core
       - const: qup-config
 
+  qcom,fifo-mode:
+    type: boolean
+    description: >
+      The serial engine does not raise RX_EOT on an idle line, so its RX DMA
+      only completes once the full DMA buffer has been filled.  Use the
+      interrupt-driven FIFO path for RX and TX instead of serial-engine DMA.
+
   interrupts:
     minItems: 1
     items:
