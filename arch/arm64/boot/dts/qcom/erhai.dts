@@ -2213,6 +2213,17 @@
 		interrupts = <GIC_SPI 373 IRQ_TYPE_LEVEL_HIGH>;
 		clocks = <&gcc GCC_QUPV3_WRAP2_S0_CLK>;
 		clock-names = "se";
+		/*
+		 * This SE never raises RX_EOT on an idle line, so its RX DMA
+		 * only completes when the 2048-byte buffer is full (measured:
+		 * one 2048-byte batch every ~5.4 s, RX_EOT never set, and
+		 * SE_UART_RX_STALE_CNT forced to 1 changes nothing).  The pogo
+		 * keyboard answers the wake notification within a few hundred
+		 * microseconds and expects a prompt reply, so run the port in
+		 * FIFO mode where the RX watermark interrupt delivers data as
+		 * it arrives.
+		 */
+		qcom,fifo-mode;
 		interconnects = <&clk_virt MASTER_QUP_CORE_2 QCOM_ICC_TAG_ALWAYS
 				 &clk_virt SLAVE_QUP_CORE_2 QCOM_ICC_TAG_ALWAYS>,
 				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ALWAYS
