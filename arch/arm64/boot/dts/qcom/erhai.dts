@@ -690,6 +690,20 @@
 		 * sensor configuration routes it to TLMM pin 97 with no pull;
 		 * its supply is the sensor I/O rail, which stays on without
 		 * sensor clients.
+		 *
+		 * NOT a wake source (2026-12-14): the deep-sleep series lets the
+		 * pad reach its real low-power state, and the sensor I/O rail is
+		 * part of what goes away there - with no pull configured the pin
+		 * then floats.  Irq 194 ("Cover") woke the pad on 2026-12-13
+		 * 09:55 / 20:05 and on 2026-12-14 00:38 (166 s into a
+		 * power-button-only suspend, RTC_ALARM=0, pwrkey=0, per
+		 * /var/log/erhai-wake-ledger.log), and another erhai user on the
+		 * OLD pogo driver reports the same random wakes, so this is the
+		 * pin and not the keyboard driver.  The suspend policy is
+		 * "the power button is the only wake": without wakeup-source the
+		 * key never takes part in gpio_keys_enable_wakeup(), so its IRQ
+		 * is not armed as a PDC wakeup and a floating line cannot wake
+		 * the SoC.  linux,can-disable keeps the sysfs mask usable.
 		 */
 		switch-lid {
 			label = "Cover";
@@ -697,8 +711,6 @@
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_LID>;
 			linux,can-disable;
-			wakeup-source;
-			wakeup-event-action = <EV_ACT_DEASSERTED>;
 		};
 	};
 
