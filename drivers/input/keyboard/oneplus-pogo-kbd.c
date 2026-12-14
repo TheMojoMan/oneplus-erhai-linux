@@ -1,757 +1,1432 @@
-// SPDX-License-Identifier: GPL-2.0-only
-// Ported to Linux from the OnePlus Android pogo-keyboard driver and its
-// devicetree
-//   kernel_platform/qcom/opensource/devicetree/oplus/oplus_pogo_kb/
-//   erhai-oplus-pogopin-kb-*.dtsi
-// in
-//   github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750
-//   commit e888579 (OnePlus OPD2415_15.0.1.701(EX01))
-// which has license GPL-2.0-only (OPLUS modules carry no per-file SPDX;
-//   that release has GPL-2.0 WITH Linux-syscall-note in COPYING)
-//
+// SPDX-License-Identifier: GPL-2.0
 /*
- * OnePlus Pad 3 (erhai) magnetic pogo keyboard driver.
+ * OnePlus / OPPO Pad pogo-pin keyboard driver (Tinno keyboard MCU)
  *
- * The pogo keyboard is a half-duplex one-wire-bus (OWB) UART device on the
- * GENI QUP serial engine at 0x880000 (ttyHS5 on Android), 921600 8N1 raw.
- * The keyboard streams HID-boot-style key reports, media-key reports and a
- * multi-touch touchpad stream autonomously once powered; a periodic sync
- * (heartbeat) packet doubles as the plug-present signal.
+ * The keyboard hangs off a half-duplex UART (921600 8N1) carried over the
+ * pogo pins: a single data wire is shared by the host TX and the keyboard
+ * TX.  The host TX is gated onto the wire by a PMIC GPIO which is only
+ * asserted while a frame is being sent; every host frame is therefore
+ * echoed back on RX.  A separate GPIO reports keyboard power and wake edges.
+ * The rail is pulsed while no keyboard is present: measured on the Pad 3,
+ * the keyboard MCU only starts its plug-in sync stream on a power-on edge
+ * and stays silent when it is re-clipped with the rail already up.
  *
- * This is a from-scratch mainline serdev port of the OnePlus vendor driver
- * (oplus device_info pogo_keyboard). The OWB framing/CRC, the keymap and
- * the touchpad decode are ported verbatim; the vendor's msm_geni_serial hooks
- * + kernel-space tty-file I/O are replaced by the serdev RX/TX path, and the
- * power/tx-en/wake lines are plain gpiods.
+ * Frame format ("one wire bus"):
  *
- * v1 is receive-only (no host TX): power the keyboard, hold the tx-enable
- * buffer in receive, parse the inbound OWB stream and report input. Host TX
- * (caps-lock LED feedback, SN/version query) is cosmetic and can be added
- * later behind the tx-enable gpio toggle.
+ *   55 x8 | F1 | src | dst | cmd | len | payload[len] | crc_hi crc_lo | FE | AA x4
+ *
+ * src/dst are 0xA1 (keyboard) and 0xA2 (pad).  CRC16 uses the IBM polynomial
+ * 0x8005 (MSB first, init 0xC596) over F1 .. payload.  Replies carry cmd + 1.
+ *
+ * Unsolicited keyboard frames: 0x01 keys (HID boot report), 0x02 consumer
+ * keys (two LE16 HID usages), 0x03 touchpad, 0x2F sync/heartbeat (~100 ms).
  */
 
+#include <linux/bitops.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
-#include <linux/workqueue.h>
 #include <linux/input/mt.h>
+#include <linux/input/touchscreen.h>
 #include <linux/interrupt.h>
-#include <linux/kobject.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/leds.h>
 #include <linux/module.h>
-#include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm.h>
+#include <linux/property.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/sysfs.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
-/* ---- OWB protocol constants (owb.h) ---- */
+#define POGO_BAUD		921600
+
 #define OWB_HEAD_SYNC		0x55
 #define OWB_TAIL_SYNC		0xAA
-#define OWB_START_CODE		0xF1
-#define OWB_REPEAT_CODE		0xF2
-#define OWB_END_CODE		0xFE
-#define OWB_ADDR_KEYBOARD	0xA1
+#define OWB_START		0xF1
+#define OWB_START_REPEAT	0xF2
+#define OWB_END			0xFE
+#define OWB_ADDR_KBD		0xA1
 #define OWB_ADDR_PAD		0xA2
 
-#define OWB_CMD_GENERAL_KEY	0x01
-#define OWB_CMD_MEDIA_KEY	0x02
-#define OWB_CMD_TOUCHPAD	0x03
-#define OWB_CMD_MOUSE		0x04
-#define OWB_CMD_SYNC_UPLOAD	0x2F	/* power-up (sub 0x01) + heartbeat (sub 0x05) */
+#define OWB_HEAD_SYNC_LEN	8
+#define OWB_TAIL_SYNC_LEN	4
+#define OWB_HDR_LEN		5	/* start, src, dst, cmd, len */
+#define OWB_TRAILER_LEN		5	/* crc(2), end, tail sync(2) seen on rx */
+#define OWB_MAX_PAYLOAD		128
+#define OWB_RX_BUF_LEN		(OWB_HDR_LEN + OWB_MAX_PAYLOAD + OWB_TRAILER_LEN)
+#define OWB_TX_BUF_LEN		(OWB_HEAD_SYNC_LEN + OWB_HDR_LEN + OWB_MAX_PAYLOAD + \
+				 2 + 1 + OWB_TAIL_SYNC_LEN)
 
-/* CRC-16/IBM as used by the keyboard MCU: poly 0x8005, MSB-first, init 0xC596 */
 #define OWB_CRC_POLY		0x8005
 #define OWB_CRC_INIT		0xC596
 
-#define OWB_BUF_SIZE		256
-#define TOUCH_FINGER_MAX	5
-#define KEYBOARD_NUM_KEYS	256
-#define KEYBOARD_MM_NUM_KEYS	23
+/* main commands */
+#define OWB_CMD_KEYS		0x01
+#define OWB_CMD_MEDIA_KEYS	0x02
+#define OWB_CMD_TOUCHPAD	0x03
+#define OWB_CMD_PARAM_SET	0x20
+#define OWB_CMD_SYNC_UPLOAD	0x2F
+#define OWB_CMD_GENERAL		0x3A
+#define OWB_CMD_GENERAL_ACK	0x3B
 
-/* vendor-private keycodes (pogo_keyboard.h) used by the media-key table */
-#define KEY_LOCKSCREEN		0x280
-#define KEY_SWITCHLANUAGE	0x282
-#define KEY_MICDISABLE		0x283
-#define KEY_TOUCHPANELMUTE	0x284
-#define KEY_GLOBALSEARCH	0x285
-#define KEY_FULLSCREEN		0x286
-#define KEY_SPLITSCREEN		0x287
-#define KEY_SUPERINTCON		0x289
-#define KEY_CUSTOMERAPP1	0x28a
-#define KEY_CUSTOMERAPP2	0x28b
-#ifndef KEY_AI
-#define KEY_AI			0x28c
-#endif
+/* 0x3A sub commands */
+#define OWB_GEN_SLEEP		0x02
+#define OWB_GEN_BATTERY_STATUS	0x0E
+#define OWB_GEN_TOUCHPAD	0x11	/* touchpad mute, value 1 = muted */
+#define OWB_GEN_BRIGHTNESS	0x1C
 
-struct touch_event {
-	int id;
-	int is_down;
-	int is_left;
-	int is_right;
-	int x;
-	int y;
-	int area;
+/* sync upload sub commands */
+#define OWB_SYNC_PLUG_IN	0x01
+#define OWB_SYNC_HEARTBEAT	0x05
+
+/* timing, all derived from the vendor driver */
+#define POGO_TX_GATE_ON_US	450
+#define POGO_TX_GATE_OFF_US	300
+#define POGO_ECHO_TIMEOUT_MS	50
+#define POGO_RESP_TIMEOUT_MS	100
+#define POGO_XFER_RETRIES	3
+#define POGO_DETECT_DEBOUNCE_MS	120
+#define POGO_HB_POLL_MS		250
+#define POGO_HB_IDLE_MS		2000	/* detached: nothing to watch, poll slowly */
+#define POGO_HB_TIMEOUT_MS	500	/* after the MCU is awake */
+#define POGO_BOOT_TIMEOUT_MS	2000	/* wake handshake grace, as the vendor */
+#define POGO_RAIL_OFF_MS	300	/* rail low time of a probe cycle */
+#define POGO_PROBE_ON_MS	2500	/* rail high window while detached */
+
+#define POGO_TOUCH_FINGERS	5
+#define POGO_TOUCH_REC_LEN	5
+#define POGO_KEY_REPORT_LEN	8
+#define POGO_MEDIA_REPORT_LEN	4
+#define POGO_MAC_LEN		6
+#define POGO_BACKLIGHT_MAX	100	/* MCU accepts 0..100 */
+
+/*
+ * Per-project hardware description, selected by the compatible string.
+ * The 0x3A general sub-commands grew over the keyboard generations:
+ * caihong (sm8650 era) has neither the wake notification nor a
+ * backlight, erhai (sm8750 era) adds the wake notification, iceland
+ * (sm8850 era) adds the keyboard backlight.
+ */
+#define POGO_FEAT_WAKE_NOTIFY	BIT(0)
+#define POGO_FEAT_BACKLIGHT	BIT(1)
+
+static const char * const caihong_names[] = {
+	"OPPO Pad 3 Pro Keyboard",
+	"OnePlus Pad Pro Keyboard",
+	"OnePlus Pad Smart Keyboard",
+};
+
+static const char * const erhai_names[] = {
+	"OPPO Pad 4 Pro Keyboard",
+	"OnePlus Pad 2 Pro Keyboard",
+	"OnePlus Pad 3 Keyboard",
+};
+
+static const char * const iceland_names[] = {
+	"OPPO Pad 5 Pro Smart Keyboard",
+	"OnePlus Pad 3 Pro Smart Keyboard",
+	"OnePlus Pad 4 Smart Keyboard",
+};
+
+struct pogo_kbd_hw {
+	unsigned int features;
+	u32 tp_max_x, tp_max_y;
+	u32 tp_res_x, tp_res_y;
+	const char * const *names;
+	unsigned int num_names;
+};
+
+static const struct pogo_kbd_hw pogo_caihong_hw = {
+	.tp_max_x = 2764,
+	.tp_max_y = 1630,
+	.names = caihong_names,
+	.num_names = ARRAY_SIZE(caihong_names),
+};
+
+static const struct pogo_kbd_hw pogo_erhai_hw = {
+	.features = POGO_FEAT_WAKE_NOTIFY,
+	.tp_max_x = 2764,
+	.tp_max_y = 1630,
+	.tp_res_x = 23,
+	.tp_res_y = 23,
+	.names = erhai_names,
+	.num_names = ARRAY_SIZE(erhai_names),
+};
+
+static const struct pogo_kbd_hw pogo_iceland_hw = {
+	.features = POGO_FEAT_WAKE_NOTIFY | POGO_FEAT_BACKLIGHT,
+	.tp_max_x = 2560,
+	.tp_max_y = 1440,
+	.tp_res_x = 24,
+	.tp_res_y = 25,
+	.names = iceland_names,
+	.num_names = ARRAY_SIZE(iceland_names),
 };
 
 struct pogo_kbd {
 	struct serdev_device *serdev;
 	struct device *dev;
 
-	struct gpio_desc *power_gpio;	/* gpio85 - pogo power enable */
-	struct gpio_desc *txen_gpio;	/* gpio83 - uart tx direction enable */
-	struct gpio_desc *wake_gpio;	/* gpio96 - plug/wake detect (unused in v1) */
-	struct delayed_work poll_work;	/* power-cycle/detect/keepalive poll */
-	unsigned long last_rx;		/* jiffies of last valid frame */
-	int fail_cycles;		/* consecutive detect cycles with no data */
-	bool got_data;
+	struct gpio_desc *power_gpio;
+	struct gpio_desc *tx_en_gpio;
+	struct gpio_desc *wake_gpio;
+	int wake_irq;
+	bool wake_irq_enabled;
 
+	/* rx frame assembly, serdev receive context only */
+	u8 rx_buf[OWB_RX_BUF_LEN];
+	unsigned int rx_len;
+	unsigned int rx_expected;
+	unsigned int sync_cnt;
+	bool in_frame;
+
+	/* host -> keyboard transfers */
+	struct mutex io_lock;
+	struct mutex state_lock;
+	struct completion echo_done;
+	struct completion resp_done;
+	u8 tx_cmd;
+	bool tx_pending;
+	bool quitting;
+	u8 resp[OWB_MAX_PAYLOAD];
+	unsigned int resp_len;
+	u8 tx_expect[OWB_TX_BUF_LEN - OWB_HEAD_SYNC_LEN - 2];
+	unsigned int tx_expect_len;
+	u8 tx_response_sub;
+	bool serdev_opened;
+
+	/* link state */
+	bool powered;
+	bool connected;
+	bool attached;
+	bool hb_seen;		/* MCU left its plug-in phase */
+	bool wake_acked;	/* MCU accepted the current wake notification */
+	bool wake_in_progress;
+	bool suspended;
+	unsigned long last_rx;
+	unsigned long rail_on;	/* when the rail was last switched on */
+	u8 brand;
+	const struct pogo_kbd_hw *hw;
+	u8 mac[POGO_MAC_LEN];
+	int battery_level;
+	u8 nfc_status;
+	u32 tp_max_x, tp_max_y;
+	u32 tp_res_x, tp_res_y;
+	bool tp_muted;		/* MCU touchpad mute state, from the sync frames */
+	bool tp_restore;	/* state to restore after Fn + touchpad key */
+
+	struct workqueue_struct *workq;
+	struct delayed_work detect_work;
+	struct delayed_work hb_work;
+	struct work_struct plug_work;
+	struct work_struct led_work;
+	struct work_struct tp_work;
+	bool caps_led;
+	struct led_classdev backlight;
+	u8 brightness;
+
+	/* input */
+	struct mutex input_lock;
 	struct input_dev *kbd;
-	struct input_dev *touchpad;
-	bool attached;		/* OWB keyboard stream alive (sysfs) */
-	u8 nfc_status;		/* keyboard NFC front-end: 1 = card near, 0 = far */
-
-	/* detection diagnostics (per poll cycle) */
-	u32 rx_frames;		/* completed OWB frames since probe */
-	u32 rx_bad;		/* completed frames that failed CRC */
-	u32 rx_frames_mark;	/* rx_frames at the last dead poll */
-	u32 rx_bad_mark;	/* rx_bad at the last dead poll */
-
-	u32 tp_x_max, tp_y_max, tp_x_res, tp_y_res;
-	bool touch_support;
-	u16 crc_init;
-
-	/* OWB receive state machine (persists across serdev receive_buf calls) */
-	bool recv_start;
-	u8 head_sync_cnt;
-	u16 idx;
-	u8 recv_buf[OWB_BUF_SIZE];
-
-	/* keyboard state (HID boot protocol: 1 ctrl + 1 rsvd + 6 keys) */
-	u8 old[8];
-	u8 cur[8];
-	u16 mm_old[2];
-	u16 mm_new[2];
-	u16 mm_reported[2];	/* keycode emitted at press, per mm slot */
-	u16 gen_emitted[KEYBOARD_NUM_KEYS];	/* general path: scancode -> keycode reported while down */
-	bool fn_held;		/* magnifier key held => Fn modifier active */
-
-	/* touchpad state */
-	u32 touch_down;
-	u32 touch_temp;
-	int prev_finger_count;
-	u8 touchpad_data[5 + TOUCH_FINGER_MAX * 5];
-	struct touch_event event;
+	struct input_dev *tp;
+	u8 old_keys[POGO_KEY_REPORT_LEN];
+	u8 old_media[POGO_MEDIA_REPORT_LEN];
+	u16 media_reported[2];	/* keycode emitted at press, per media slot */
+	u16 key_reported[256];	/* keycode emitted at press, per scancode */
+	bool fn_held;		/* magnifier key held: Fn modifier active */
+	char kbd_name[64];
+	char tp_name[64];
 };
 
-/* HID usage -> Linux keycode, mirrors usbkbd.c / vendor keyboard.c verbatim */
-#define unk KEY_UNKNOWN
-static const unsigned char pogo_keymap[KEYBOARD_NUM_KEYS] = {
+/* HID boot keyboard usage -> linux keycode, identical to usbkbd + vendor extras */
+static const unsigned char pogo_keycode[256] = {
 	  0,  0,  0,  0, 30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38,
 	 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,  2,  3,
 	  4,  5,  6,  7,  8,  9, 10, 11, 28,  1, 14, 15, 57, 12, 13, 26,
 	 27, 43, 43, 39, 40, 41, 51, 52, 53, 58, 59, 60, 61, 62, 63, 64,
-	 65, 66, 67, 68, 87, 88, 99, 70,119,110,102,104,111,107,109,106,
-	105,108,103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
-	 72, 73, 82, 83, 86,127,116,117,183,184,185,186,187,188,189,190,
-	191,192,193,194,134,138,130,132,128,129,131,137,133,135,136,113,
-	115,114,unk,unk,unk,121,unk, 89, 93,124, 92, 94, 95,unk,unk,unk,
-	122,123, 90, 91, 85,unk,unk,unk,unk,unk,unk,unk,111,unk,unk,unk,
-	unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,
-	unk,unk,unk,unk,unk,unk,179,180,unk,unk,unk,unk,unk,unk,unk,unk,
-	unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,unk,
-	unk,unk,unk,unk,unk,unk,unk,unk,111,unk,unk,unk,unk,unk,unk,unk,
-	 29, 42, 56,125, 97, 54,100,126,164,166,165,163,161,115,114,113,
-	150,158,159,128,136,177,178,176,142,152,173,140,unk,unk,unk,unk
+	 65, 66, 67, 68, 87, 88, 99, 70, 119, 110, 102, 104, 111, 107, 109, 106,
+	105, 108, 103, 69, 98, 55, 74, 78, 96, 79, 80, 81, 75, 76, 77, 71,
+	 72, 73, 82, 83, 86, 127, 116, 117, 183, 184, 185, 186, 187, 188, 189, 190,
+	191, 192, 193, 194, 134, 138, 130, 132, 128, 129, 131, 137, 133, 135, 136, 113,
+	115, 114,  0,  0,  0, 121,  0, 89, 93, 124, 92, 94, 95,  0,  0,  0,
+	122, 123, 90, 91, 85,  0,  0,  0,  0,  0,  0,  0, 111,  0,  0,  0,
+	  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+	  0,  0,  0,  0,  0,  0, 179, 180,  0,  0,  0,  0,  0,  0,  0,  0,
+	  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+	  0,  0,  0,  0,  0,  0,  0,  0, 111,  0,  0,  0,  0,  0,  0,  0,
+	 29, 42, 56, 125, 97, 54, 100, 126, 164, 166, 165, 163, 161, 115, 114, 113,
+	150, 158, 159, 128, 136, 177, 178, 176, 142, 152, 173, 140,  0,  0,  0,  0
 };
 
-static const unsigned short mm_keymap[KEYBOARD_MM_NUM_KEYS][2] = {
-	{0x70,  KEY_BRIGHTNESSDOWN},
-	{0x6f,  KEY_BRIGHTNESSUP},
-	{0xe2,  KEY_MUTE},
-	{0xea,  KEY_VOLUMEDOWN},
-	{0xe9,  KEY_VOLUMEUP},
-	{0x224, KEY_ESC},
-	{0x38e, KEY_LOCKSCREEN},
-	{0x390, KEY_SWITCHLANUAGE},
-	{0x391, KEY_MICDISABLE},
-	{0x392, KEY_TOUCHPANELMUTE},
-	{0x393, KEY_GLOBALSEARCH},
-	{0x394, KEY_FULLSCREEN},
-	{0x395, KEY_SPLITSCREEN},
-	{0x397, KEY_SUPERINTCON},
-	{0x398, KEY_CUSTOMERAPP1},
-	{0x399, KEY_CUSTOMERAPP2},
-	{0xcd,  KEY_PLAYPAUSE},
-	{0xb5,  KEY_NEXTSONG},
-	{0xb6,  KEY_PREVIOUSSONG},
-	{0x244, KEY_APPSELECT},
-	{0x2fa, KEY_AI},
-	{0x1d0, KEY_FN},
-	{unk,   unk},
-};
+/* the touchpad-mute key, on the consumer path */
+#define POGO_USAGE_TOUCHPAD	0x392
 
-/*
- * The magnifier key is consumed by the driver and used as the Fn modifier.
- * It arrives on the general-key path as HID scancode 114 (HID usage 0x72),
- * which pogo_keymap maps to KEY_F23 (193) -- verified by evtest on the real
- * hardware (pressing the key emits KEY_F23). NOTE: scancode 186 would map
- * to KEY_UNKNOWN and never appears in the reports; 186 was the wrong value
- * and broke the whole Fn remap (fn_held never set, F23 leaked to userspace).
- */
-#define POGO_FN_HID_SCANCODE	114
-
-/*
- * Fn + media key -> F1..F12, in physical key order left to right:
- * br-, br+, mic, touchpad-toggle, screenshot, lock,
- * rewind, play/pause, forward, mute, vol-, vol+
- */
-static const u16 pogo_fn_remap[][2] = {
-	{0x70,  KEY_F1},	/* brightness down	*/
-	{0x6f,  KEY_F2},	/* brightness up	*/
-	{0x391, KEY_F3},	/* microphone/settings	*/
-	{0x392, KEY_F4},	/* touchpad on/off	*/
-	{0x390, KEY_F5},	/* screen capture	*/
-	{0x38e, KEY_F6},	/* lock			*/
-	{0xb6,  KEY_F7},	/* rewind		*/
-	{0xcd,  KEY_F8},	/* play/pause		*/
-	{0xb5,  KEY_F9},	/* forward		*/
-	{0xe2,  KEY_F10},	/* mute			*/
-	{0xea,  KEY_F11},	/* volume down		*/
-	{0xe9,  KEY_F12},	/* volume up		*/
+/* HID consumer usage -> linux keycode for the function row */
+static const struct {
+	u16 usage;
+	u16 keycode;
+} pogo_media_keys[] = {
+	{ 0x070, KEY_BRIGHTNESSDOWN },
+	{ 0x06f, KEY_BRIGHTNESSUP },
+	{ 0x0e2, KEY_MUTE },
+	{ 0x0ea, KEY_VOLUMEDOWN },
+	{ 0x0e9, KEY_VOLUMEUP },
+	/*
+	 * The Esc key travels on the consumer path, not in the boot report:
+	 * measured on the Pad 3, pressing Esc emits usage 0x224.  The vendor
+	 * table calls it "back", but on this keyboard it is the Escape key.
+	 */
+	{ 0x224, KEY_ESC },
+	{ 0x38e, KEY_SCREENLOCK },
+	{ 0x390, KEY_KBD_LAYOUT_NEXT },
+	{ 0x391, KEY_MICMUTE },
+	{ POGO_USAGE_TOUCHPAD, KEY_TOUCHPAD_TOGGLE },
+	{ 0x393, KEY_SEARCH },
+	{ 0x394, KEY_FULL_SCREEN },
+	{ 0x395, KEY_SELECTIVE_SCREENSHOT },
+	{ 0x397, KEY_PROG1 },
+	{ 0x398, KEY_PROG2 },
+	{ 0x399, KEY_PROG3 },
+	{ 0x0cd, KEY_PLAYPAUSE },
+	{ 0x0b5, KEY_NEXTSONG },
+	{ 0x0b6, KEY_PREVIOUSSONG },
+	{ 0x244, KEY_APPSELECT },
+	{ 0x2fa, KEY_ASSISTANT },
+	{ 0x1d0, KEY_FN },
 };
 
 /*
- * Fn + keyboard-path top-row keys. The keyboard firmware sends four of the
- * top-row keys (mic, touchpad-toggle, screenshot, lock) as PLAIN HID
- * scancodes on the general-key path -- F13 (0x68), F17 (0x6c),
- * PrintScreen (0x46) and F24 (0x73), evtest-verified with Fn held -- while
- * the rest of the top row arrives as media reports (handled by
- * pogo_fn_remap above). With the magnifier (Fn) key held they must yield
- * F3..F6 (physical top-row order, left to right).
+ * The magnifier/Search key is consumed by the driver and used as the Fn
+ * modifier.  It arrives on the general-key path as HID scancode 114 (usage
+ * 0x72), which pogo_keycode maps to KEY_F23; that keycode must not leak to
+ * userspace.
  */
-static const u16 pogo_fn_gen_remap[][2] = {
-	{0x68, KEY_F3},	/* F13		-> mic / settings	*/
-	{0x6c, KEY_F4},	/* F17		-> touchpad toggle	*/
-	{0x46, KEY_F5},	/* PrintScreen	-> screenshot		*/
-	{0x73, KEY_F6},	/* F24		-> lock			*/
+#define POGO_FN_SCANCODE	114
+
+/* Fn + media key -> F1..F12, in physical top-row order, left to right */
+static const struct {
+	u16 usage;
+	u16 keycode;
+} pogo_fn_media_keys[] = {
+	{ 0x070, KEY_F1 },	/* brightness down */
+	{ 0x06f, KEY_F2 },	/* brightness up */
+	{ 0x391, KEY_F3 },	/* microphone */
+	{ POGO_USAGE_TOUCHPAD, KEY_F4 },	/* touchpad toggle */
+	{ 0x390, KEY_F5 },	/* keyboard layout */
+	{ 0x38e, KEY_F6 },	/* lock */
+	{ 0x0b6, KEY_F7 },	/* rewind */
+	{ 0x0cd, KEY_F8 },	/* play/pause */
+	{ 0x0b5, KEY_F9 },	/* forward */
+	{ 0x0e2, KEY_F10 },	/* mute */
+	{ 0x0ea, KEY_F11 },	/* volume down */
+	{ 0x0e9, KEY_F12 },	/* volume up */
 };
 
-/* resolve a media scancode to a Linux keycode, honouring the Fn modifier.
- * returns 0 if the scancode is unknown. */
-static u16 pogo_kbd_mm_lookup(struct pogo_kbd *kb, u16 kw)
+/*
+ * Fn + top-row keys that the MCU sends on the general-key path instead of
+ * the consumer path: F13 (mic), F16/F17 (touchpad toggle), PrintScreen
+ * (keyboard layout) and F24 (lock).  With Fn held they yield F3..F6.
+ * Some firmware spellings send F16 (0x6b) for the touchpad toggle instead
+ * of F17 (0x6c); both map to F4, as in the Bluetooth path of
+ * hid-multitouch.c (mt_oneplus_fn_map).
+ */
+static const struct {
+	u16 scancode;
+	u16 keycode;
+} pogo_fn_scancodes[] = {
+	{ 0x68, KEY_F3 },
+	{ 0x6b, KEY_F4 },
+	{ 0x6c, KEY_F4 },
+	{ 0x46, KEY_F5 },
+	{ 0x73, KEY_F6 },
+};
+
+/* ------------------------------------------------------------------------ */
+/* framing                                                                  */
+
+static u16 owb_crc16(const u8 *buf, unsigned int len)
 {
-	int j;
-
-	if (kb->fn_held)
-		for (j = 0; j < ARRAY_SIZE(pogo_fn_remap); j++)
-			if (pogo_fn_remap[j][0] == kw)
-				return pogo_fn_remap[j][1];
-
-	for (j = 0; j < KEYBOARD_MM_NUM_KEYS; j++)
-		if (mm_keymap[j][0] == kw)
-			return mm_keymap[j][1];
-
-	return 0;
-}
-
-/* resolve a general-key-path HID scancode to a Linux keycode, honouring Fn */
-static u16 pogo_kbd_gen_lookup(struct pogo_kbd *kb, u8 sc)
-{
-	int j;
-
-	if (kb->fn_held)
-		for (j = 0; j < ARRAY_SIZE(pogo_fn_gen_remap); j++)
-			if (pogo_fn_gen_remap[j][0] == sc)
-				return pogo_fn_gen_remap[j][1];
-
-	return pogo_keymap[sc];
-}
-
-/* ---- CRC-16/IBM (app_compute_crc16 / app_crc16_get) ---- */
-static u16 owb_crc16(const u8 *buf, int len, u16 init)
-{
-	u16 crc = init;
-	int i, b;
+	u16 crc = OWB_CRC_INIT;
+	unsigned int i, bit;
 
 	for (i = 0; i < len; i++) {
 		u8 data = buf[i];
 
-		for (b = 0; b < 8; b++) {
-			if ((((crc & 0x8000) >> 8) ^ (data & 0x80)) != 0)
-				crc = (crc << 1) ^ OWB_CRC_POLY;
-			else
-				crc = crc << 1;
+		for (bit = 0; bit < 8; bit++) {
+			bool feedback = (crc ^ (data << 8)) & 0x8000;
+
+			crc <<= 1;
+			if (feedback)
+				crc ^= OWB_CRC_POLY;
 			data <<= 1;
 		}
 	}
 	return crc;
 }
 
-/* ---- keyboard report (vendor pogo_keyboard_input_report) ---- */
-static void pogo_kbd_report_keys(struct pogo_kbd *kb, const u8 *buf)
+static unsigned int owb_build_frame(u8 *out, u8 cmd, const u8 *payload, u8 len)
 {
-	struct input_dev *dev = kb->kbd;
+	unsigned int n = 0;
+	u16 crc;
+
+	memset(out, OWB_HEAD_SYNC, OWB_HEAD_SYNC_LEN);
+	n += OWB_HEAD_SYNC_LEN;
+	out[n++] = OWB_START;
+	out[n++] = OWB_ADDR_PAD;
+	out[n++] = OWB_ADDR_KBD;
+	out[n++] = cmd;
+	out[n++] = len;
+	memcpy(&out[n], payload, len);
+	n += len;
+	crc = owb_crc16(&out[OWB_HEAD_SYNC_LEN], OWB_HDR_LEN + len);
+	out[n++] = crc >> 8;
+	out[n++] = crc & 0xff;
+	out[n++] = OWB_END;
+	memset(&out[n], OWB_TAIL_SYNC, OWB_TAIL_SYNC_LEN);
+	n += OWB_TAIL_SYNC_LEN;
+
+	return n;
+}
+
+/* ------------------------------------------------------------------------ */
+/* host -> keyboard                                                         */
+
+/*
+ * Send cmd/payload and optionally wait for the cmd + 1 reply.  The reply
+ * (cmd, len, data...) is copied to @resp when non-NULL and its length is
+ * returned.  Process context only; serialised by io_lock.
+ */
+static int pogo_xfer(struct pogo_kbd *kb, u8 cmd, const u8 *payload, u8 len,
+		     u8 *resp, unsigned int resp_size)
+{
+	u8 frame[OWB_TX_BUF_LEN];
+	unsigned int frame_len;
+	int attempt, ret = -ETIMEDOUT;
+
+	if (len > OWB_MAX_PAYLOAD)
+		return -EINVAL;
+
+	frame_len = owb_build_frame(frame, cmd, payload, len);
+	print_hex_dump_debug("pogo tx: ", DUMP_PREFIX_NONE, 32, 1, frame, frame_len, false);
+
+	mutex_lock(&kb->io_lock);
+	kb->tx_expect_len = frame_len - OWB_HEAD_SYNC_LEN - 2;
+	memcpy(kb->tx_expect, &frame[OWB_HEAD_SYNC_LEN], kb->tx_expect_len);
+	kb->tx_response_sub = cmd == OWB_CMD_GENERAL && len ? payload[0] : U8_MAX;
+	for (attempt = 0; attempt < POGO_XFER_RETRIES; attempt++) {
+		bool echoed;
+
+		if (attempt) {
+			serdev_device_write_flush(kb->serdev);
+			msleep(20);
+		}
+
+		/*
+		 * Drop any late echo/reply of the previous attempt: with
+		 * tx_pending cleared the RX path ignores frames until the
+		 * transfer below re-arms, so a delayed reply cannot complete
+		 * the fresh iteration or race the resp buffer.
+		 */
+		WRITE_ONCE(kb->tx_pending, false);
+		reinit_completion(&kb->echo_done);
+		reinit_completion(&kb->resp_done);
+		kb->tx_cmd = cmd;
+		WRITE_ONCE(kb->tx_pending, true);
+
+		gpiod_set_value_cansleep(kb->tx_en_gpio, 1);
+		usleep_range(POGO_TX_GATE_ON_US, POGO_TX_GATE_ON_US + 50);
+
+		ret = serdev_device_write(kb->serdev, frame, frame_len,
+					  msecs_to_jiffies(POGO_RESP_TIMEOUT_MS));
+		if (ret >= 0 && ret != frame_len)
+			ret = -EIO;
+		if (ret == frame_len)
+			serdev_device_wait_until_sent(kb->serdev,
+						      msecs_to_jiffies(20));
+
+		/*
+		 * Release the wire as soon as the last bit is out: the MCU
+		 * answers within a few hundred microseconds and would collide
+		 * with our idle-high TX driver otherwise.  The echo is only
+		 * checked afterwards, it is already queued in the tty buffer.
+		 */
+		usleep_range(POGO_TX_GATE_OFF_US, POGO_TX_GATE_OFF_US + 50);
+		gpiod_set_value_cansleep(kb->tx_en_gpio, 0);
+
+		echoed = wait_for_completion_timeout(&kb->echo_done,
+				msecs_to_jiffies(POGO_ECHO_TIMEOUT_MS)) != 0;
+
+		if (ret < 0) {
+			dev_warn(kb->dev, "cmd 0x%02x write failed: %d\n", cmd, ret);
+			serdev_device_write_flush(kb->serdev);
+			continue;
+		}
+		if (!echoed) {
+			dev_info(kb->dev, "cmd 0x%02x: no echo (write ret %d/%u)\n",
+				 cmd, ret, frame_len);
+			ret = -EIO;
+			continue;
+		}
+		if (!resp) {
+			ret = 0;
+			break;
+		}
+		if (wait_for_completion_timeout(&kb->resp_done,
+				msecs_to_jiffies(POGO_RESP_TIMEOUT_MS))) {
+			unsigned int n = min(kb->resp_len, resp_size);
+
+			/* stop the RX path before copying the reply out */
+			WRITE_ONCE(kb->tx_pending, false);
+			memcpy(resp, kb->resp, n);
+			ret = n;
+			break;
+		}
+		dev_dbg(kb->dev, "cmd 0x%02x: no reply\n", cmd);
+		ret = -ETIMEDOUT;
+	}
+	WRITE_ONCE(kb->tx_pending, false);
+	mutex_unlock(&kb->io_lock);
+
+	return ret;
+}
+
+static int pogo_set_general(struct pogo_kbd *kb, u8 sub, u8 value)
+{
+	const u8 payload[] = { sub, 0x01, value };
+	u8 resp[8];
+	int ret;
+
+	ret = pogo_xfer(kb, OWB_CMD_GENERAL, payload, sizeof(payload),
+			resp, sizeof(resp));
+	if (ret < 0)
+		return ret;
+	if (ret != 5 || resp[0] != OWB_CMD_GENERAL_ACK || resp[1] != 0x03 ||
+	    resp[2] != sub || resp[3] != 0x01 || resp[4] != value)
+		return -EPROTO;
+	return 0;
+}
+
+static int pogo_set_sleep(struct pogo_kbd *kb, bool sleep)
+{
+	const u8 payload[] = { OWB_GEN_SLEEP, 0x01, sleep };
+	u8 resp[8];
+	int ret;
+
+	ret = pogo_xfer(kb, OWB_CMD_GENERAL, payload, sizeof(payload),
+			resp, sizeof(resp));
+	if (ret < 0)
+		return ret;
+
+	/* The MCU applied the state only when the final status byte is one. */
+	if (ret != 6 || resp[0] != OWB_CMD_GENERAL_ACK || resp[1] != 0x04 ||
+	    resp[2] != OWB_GEN_SLEEP || resp[3] != 0x02 ||
+	    resp[4] != sleep || resp[5] != 0x01)
+		return -EPROTO;
+
+	return 0;
+}
+
+static int pogo_set_leds(struct pogo_kbd *kb)
+{
+	/* parameter 0x0D "led state": caps, reserved, mute, mic */
+	const u8 payload[] = { 0x0D, 0x04, kb->caps_led, 0x00, 0x00, 0x00 };
+
+	return pogo_xfer(kb, OWB_CMD_PARAM_SET, payload, sizeof(payload),
+			 NULL, 0);
+}
+
+/*
+ * Revert the touchpad mute the MCU applies when the touchpad key is
+ * pressed.  The MCU answers 3b 03 11 01 01 for both states.
+ */
+static int pogo_set_touchpad(struct pogo_kbd *kb, bool muted)
+{
+	const u8 payload[] = { OWB_GEN_TOUCHPAD, 0x01, muted };
+	u8 resp[8];
+	int ret;
+
+	ret = pogo_xfer(kb, OWB_CMD_GENERAL, payload, sizeof(payload),
+			resp, sizeof(resp));
+	if (ret < 0)
+		return ret;
+	if (ret != 5 || resp[0] != OWB_CMD_GENERAL_ACK || resp[1] != 0x03 ||
+	    resp[2] != OWB_GEN_TOUCHPAD || resp[3] != 0x01 || resp[4] != 0x01)
+		return -EPROTO;
+	return 0;
+}
+
+static void pogo_tp_work(struct work_struct *work)
+{
+	struct pogo_kbd *kb = container_of(work, struct pogo_kbd, tp_work);
+	int ret;
+
+	if (READ_ONCE(kb->quitting) || READ_ONCE(kb->suspended) ||
+	    !READ_ONCE(kb->connected))
+		return;
+
+	ret = pogo_set_touchpad(kb, kb->tp_restore);
+	if (ret)
+		dev_warn(kb->dev, "touchpad state restore failed: %d\n", ret);
+}
+
+/* ------------------------------------------------------------------------ */
+/* input reporting (input_lock held)                                        */
+
+/* resolve a general-key-path scancode to a keycode, honouring Fn */
+static u16 pogo_scancode_keycode(struct pogo_kbd *kb, u8 sc)
+{
 	int i;
 
-	/* 8 bytes: 1 ctrl byte + 1 reserved + 6 key scancodes */
-	memcpy(kb->cur, &buf[1], 8);
+	if (kb->fn_held)
+		for (i = 0; i < ARRAY_SIZE(pogo_fn_scancodes); i++)
+			if (pogo_fn_scancodes[i].scancode == sc)
+				return pogo_fn_scancodes[i].keycode;
+
+	return pogo_keycode[sc];
+}
+
+static void pogo_report_keys(struct pogo_kbd *kb, const u8 *rep)
+{
+	struct input_dev *input = kb->kbd;
+	int i;
 
 	for (i = 0; i < 8; i++)
-		input_report_key(dev, pogo_keymap[i + 224], (kb->cur[0] >> i) & 1);
+		input_report_key(input, pogo_keycode[i + 224], (rep[0] >> i) & 1);
 
-	/* settle the Fn (magnifier) modifier state BEFORE resolving keys:
-	 * the magnifier and a combo key can appear in the same report. */
-	if (memscan(kb->cur + 2, POGO_FN_HID_SCANCODE, 6) != kb->cur + 8)
-		kb->fn_held = true;	/* magnifier: Fn modifier down */
-	else if (memscan(kb->old + 2, POGO_FN_HID_SCANCODE, 6) != kb->old + 8)
-		kb->fn_held = false;	/* magnifier released */
+	/*
+	 * Settle the Fn state before resolving this report's keys: the
+	 * magnifier and the combo key can arrive in the same report.
+	 */
+	if (memchr(rep + 2, POGO_FN_SCANCODE, 6))
+		kb->fn_held = true;
+	else if (memchr(kb->old_keys + 2, POGO_FN_SCANCODE, 6))
+		kb->fn_held = false;
 
-	for (i = 2; i < 8; i++) {
-		if (kb->old[i] > 3 &&
-		    memscan(kb->cur + 2, kb->old[i], 6) == kb->cur + 8) {
-			u16 code;
+	for (i = 2; i < POGO_KEY_REPORT_LEN; i++) {
+		u8 old = kb->old_keys[i], new = rep[i];
+		u16 code;
 
-			if (kb->old[i] == POGO_FN_HID_SCANCODE)
+		if (old > 3 && !memchr(rep + 2, old, 6)) {
+			if (old == POGO_FN_SCANCODE)
 				continue;	/* Fn modifier, silent */
 			/*
-			 * Release the keycode that was emitted at press time
-			 * (gen_emitted); the Fn state may have changed while
-			 * the key was held (Fn+F13-held -> F3, Fn released,
-			 * key released -> must emit F3 release, not F13).
+			 * Release the keycode that was emitted at press time:
+			 * Fn may have changed while the key was held.
 			 */
-			code = kb->gen_emitted[kb->old[i]] ?:
-			       (u16)pogo_keymap[kb->old[i]];
-			if (code && code != unk)
-				input_report_key(dev, code, 0);
-			kb->gen_emitted[kb->old[i]] = 0;
-		}
-		if (kb->cur[i] > 3 &&
-		    memscan(kb->old + 2, kb->cur[i], 6) == kb->old + 8) {
-			u16 code;
-
-			if (kb->cur[i] == POGO_FN_HID_SCANCODE)
-				continue;	/* Fn modifier, silent */
-			code = pogo_kbd_gen_lookup(kb, kb->cur[i]);
-			if (code && code != unk) {
-				input_report_key(dev, code, 1);
-				kb->gen_emitted[kb->cur[i]] = code;
-			}
-		}
-	}
-
-	input_sync(dev);
-	memcpy(kb->old, kb->cur, 8);
-}
-
-static void *memscan_ex(void *addr, int c, size_t size)
-{
-	u8 *p = addr;
-
-	while (size) {
-		u16 key = *p | ((*(p + 1)) << 8);
-
-		if (key == c)
-			return p;
-		p += 2;
-		size -= 2;
-	}
-	return p;
-}
-
-/* ---- media-key report (vendor pogo_keyboard_mm_input_report) ---- */
-static void pogo_kbd_report_mm(struct pogo_kbd *kb, const u8 *buf)
-{
-	struct input_dev *dev = kb->kbd;
-	int i;
-	u16 code;
-
-	memcpy(kb->mm_new, &buf[1], 4);
-	for (i = 0; i < 2; i++) {
-		u16 kw = kb->mm_old[i];
-
-		/*
-		 * Release: report the same keycode that was emitted at press
-		 * time (mm_reported). Falling back to a fresh lookup would be
-		 * wrong if the Fn modifier changed while the key was held
-		 * (Fn+vol-up held, Fn released, vol-up released -> must emit
-		 * KEY_F12 release, not a stray KEY_VOLUMEUP release).
-		 */
-		if (kw && memscan_ex(kb->mm_new, kw, 4) == (void *)(kb->mm_new + 2)) {
-			code = kb->mm_reported[i] ?:
-			       pogo_kbd_mm_lookup(kb, kw);
+			code = kb->key_reported[old];
+			if (!code)
+				code = pogo_keycode[old];
 			if (code)
-				input_report_key(dev, code, 0);
-			kb->mm_reported[i] = 0;
+				input_report_key(input, code, 0);
+			else
+				dev_dbg(kb->dev, "unknown scancode %#x released\n", old);
+			kb->key_reported[old] = 0;
 		}
-
-		kw = kb->mm_new[i];
-		if (kw && memscan_ex(kb->mm_old, kw, 4) == (void *)(kb->mm_old + 2)) {
-			code = pogo_kbd_mm_lookup(kb, kw);
+		if (new > 3 && !memchr(kb->old_keys + 2, new, 6)) {
+			if (new == POGO_FN_SCANCODE)
+				continue;	/* Fn modifier, silent */
+			code = pogo_scancode_keycode(kb, new);
 			if (code) {
-				input_report_key(dev, code, 1);
-				kb->mm_reported[i] = code;
+				input_report_key(input, code, 1);
+				kb->key_reported[new] = code;
+			} else {
+				dev_dbg(kb->dev, "unknown scancode %#x pressed\n", new);
 			}
 		}
 	}
-
-	input_sync(dev);
-	memcpy(kb->mm_old, kb->mm_new, 4);
+	input_sync(input);
+	memcpy(kb->old_keys, rep, POGO_KEY_REPORT_LEN);
 }
 
-/* ---- touchpad report (vendor touchpad_input_report) ---- */
-static void reset_tool_buttons(struct input_dev *dev)
+/* resolve a consumer usage to a keycode, honouring Fn */
+static u16 pogo_media_keycode(struct pogo_kbd *kb, u16 usage)
 {
-	input_report_key(dev, BTN_TOOL_FINGER, 0);
-	input_report_key(dev, BTN_TOOL_DOUBLETAP, 0);
-	input_report_key(dev, BTN_TOOL_TRIPLETAP, 0);
-	input_report_key(dev, BTN_TOOL_QUADTAP, 0);
-	input_report_key(dev, BTN_TOOL_QUINTTAP, 0);
+	int i;
+
+	if (kb->fn_held)
+		for (i = 0; i < ARRAY_SIZE(pogo_fn_media_keys); i++)
+			if (pogo_fn_media_keys[i].usage == usage)
+				return pogo_fn_media_keys[i].keycode;
+
+	for (i = 0; i < ARRAY_SIZE(pogo_media_keys); i++)
+		if (pogo_media_keys[i].usage == usage)
+			return pogo_media_keys[i].keycode;
+	return 0;
 }
 
-static void report_tool_button(struct input_dev *dev, int fingers)
+static bool pogo_media_has(const u8 *rep, u16 usage)
 {
-	switch (fingers) {
-	case 1: input_report_key(dev, BTN_TOOL_FINGER, 1); break;
-	case 2: input_report_key(dev, BTN_TOOL_DOUBLETAP, 1); break;
-	case 3: input_report_key(dev, BTN_TOOL_TRIPLETAP, 1); break;
-	case 4: input_report_key(dev, BTN_TOOL_QUADTAP, 1); break;
-	case 5: input_report_key(dev, BTN_TOOL_QUINTTAP, 1); break;
-	default: break;
+	return get_unaligned_le16(rep) == usage ||
+	       get_unaligned_le16(rep + 2) == usage;
+}
+
+static void pogo_report_media(struct pogo_kbd *kb, const u8 *rep)
+{
+	struct input_dev *input = kb->kbd;
+	int i;
+
+	for (i = 0; i < POGO_MEDIA_REPORT_LEN; i += 2) {
+		u16 old = get_unaligned_le16(kb->old_media + i);
+		u16 new = get_unaligned_le16(rep + i);
+		u16 code;
+
+		if (old && !pogo_media_has(rep, old)) {
+			/* release the keycode emitted at press time */
+			code = kb->media_reported[i / 2];
+			if (!code)
+				code = pogo_media_keycode(kb, old);
+			if (code)
+				input_report_key(input, code, 0);
+			kb->media_reported[i / 2] = 0;
+		}
+		if (new && !pogo_media_has(kb->old_media, new)) {
+			/*
+			 * The MCU mutes its own touchpad when this key is
+			 * pressed, before it reports the key, whether or not
+			 * Fn is held.  With Fn it must only produce F4, so
+			 * revert the mute to the state the MCU last reported.
+			 */
+			if (new == POGO_USAGE_TOUCHPAD && kb->fn_held) {
+				kb->tp_restore = kb->tp_muted;
+				queue_work(kb->workq, &kb->tp_work);
+			}
+			code = pogo_media_keycode(kb, new);
+			if (code) {
+				input_report_key(input, code, 1);
+				kb->media_reported[i / 2] = code;
+			} else {
+				dev_dbg(kb->dev, "unknown consumer usage %#x\n", new);
+			}
+		}
 	}
+	input_sync(input);
+	memcpy(kb->old_media, rep, POGO_MEDIA_REPORT_LEN);
 }
 
-static void pogo_kbd_report_touch(struct pogo_kbd *kb, const u8 *buf)
+/*
+ * Touchpad payload: fingers x {flags, x_lo, x_hi, y_lo, y_hi} followed by
+ * an optional 16 bit pressure, a finger count byte and a button byte.
+ * flags: [7:4] slot id, [1] down, [1:0] palm (2 = palm).
+ */
+static void pogo_report_touchpad(struct pogo_kbd *kb, const u8 *data,
+				 unsigned int len)
 {
-	struct input_dev *dev = kb->touchpad;
-	struct touch_event *event = &kb->event;
-	struct touch_event temp;
-	u8 *data = kb->touchpad_data;
-	int i, j, fingers, len, offset, finger_count = 0;
-	u8 palm;
-	u32 xarea;
+	struct input_dev *input = kb->tp;
+	unsigned int fingers, i;
+	u8 buttons;
 
-	if (!dev)
+	if (len < 2)
+		return;
+	buttons = data[len - 1];
+	fingers = data[len - 2];
+	if (fingers > POGO_TOUCH_FINGERS ||
+	    fingers * POGO_TOUCH_REC_LEN + 2 > len)
 		return;
 
-	len = buf[0];
-	if (len <= 0 || len > sizeof(kb->touchpad_data))
-		return;
-	fingers = buf[len - 1];
-	if (fingers < 0 || fingers > TOUCH_FINGER_MAX)
-		return;
+	for (i = 0; i < fingers; i++) {
+		const u8 *rec = data + i * POGO_TOUCH_REC_LEN;
+		unsigned int slot = rec[0] >> 4;
+		bool down = rec[0] & BIT(1);
+		unsigned int tool = (rec[0] & 0x03) == 0x02 ?
+				    MT_TOOL_PALM : MT_TOOL_FINGER;
 
-	if (!memcmp(data, &buf[1], fingers * 5) &&
-	    !memcmp(&data[len - 1], &buf[len], 1))
-		return;
-
-	memset(&temp, 0, sizeof(temp));
-	memcpy(data, &buf[1], len);
-	temp.is_left = data[len - 1] & 0x01;
-	temp.is_right = (data[len - 1] >> 1) & 0x01;
-
-	for (j = 0; j < fingers; j++) {
-		offset = 5 * j;
-		temp.id = (data[offset] >> 4) & 0xf;
-		temp.is_down = (data[offset] >> 1) & 0x01;
-		palm = data[offset] & 0x03;
-		temp.x = data[offset + 1] | data[offset + 2] << 8;
-		temp.y = data[offset + 3] | data[offset + 4] << 8;
-		xarea = kb->tp_x_max / 3;
-		temp.area = (temp.x > xarea && temp.x < 2 * xarea) ? 1 : 0;
-
-		if (temp.id >= TOUCH_FINGER_MAX)
+		if (slot >= POGO_TOUCH_FINGERS)
 			continue;
-
-		input_mt_slot(dev, temp.id);
-		if (temp.is_down) {
-			input_mt_report_slot_state(dev, MT_TOOL_FINGER, true);
-			input_report_key(dev, BTN_TOUCH, 1);
-			kb->touch_down |= BIT(temp.id);
-			kb->touch_temp |= BIT(temp.id);
-			input_report_abs(dev, ABS_MT_POSITION_X, temp.x);
-			input_report_abs(dev, ABS_MT_POSITION_Y, temp.y);
-			if (palm == 0x02) {
-				input_report_abs(dev, ABS_MT_TOUCH_MINOR, 255);
-				input_report_abs(dev, ABS_MT_TOUCH_MAJOR, 255);
-			}
-			finger_count++;
-		} else {
-			input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
-			kb->touch_down &= ~BIT(temp.id);
-			if (unlikely(kb->touch_down ^ kb->touch_temp)) {
-				for (i = 0; i < TOUCH_FINGER_MAX; i++) {
-					if (BIT(i) & (kb->touch_down ^ kb->touch_temp)) {
-						input_mt_slot(dev, i);
-						input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
-					}
-				}
-			}
-			if (!kb->touch_down) {
-				for (i = 0; i < TOUCH_FINGER_MAX; i++) {
-					input_mt_slot(dev, i);
-					input_report_abs(dev, ABS_MT_TOUCH_MINOR, 0);
-					input_report_abs(dev, ABS_MT_TOUCH_MAJOR, 0);
-					input_mt_report_slot_state(dev, MT_TOOL_FINGER, false);
-				}
-				input_report_key(dev, BTN_TOUCH, 0);
-				reset_tool_buttons(dev);
-				kb->touch_temp = 0;
-				kb->touch_down = 0;
-				kb->prev_finger_count = 0;
-				input_sync(dev);
-				return;
-			}
+		input_mt_slot(input, slot);
+		input_mt_report_slot_state(input, tool, down);
+		if (down) {
+			input_report_abs(input, ABS_MT_POSITION_X,
+					 get_unaligned_le16(rec + 1));
+			input_report_abs(input, ABS_MT_POSITION_Y,
+					 get_unaligned_le16(rec + 3));
 		}
 	}
-
-	if (kb->prev_finger_count != finger_count) {
-		reset_tool_buttons(dev);
-		kb->prev_finger_count = finger_count;
-		report_tool_button(dev, kb->prev_finger_count);
-	}
-
-	if (fingers > 0) {
-		if (temp.is_left || (event->is_left && !temp.is_left)) {
-			event->is_left = temp.is_left;
-			input_report_key(dev, BTN_LEFT, temp.is_left);
-		}
-		if (temp.is_right || (event->is_right && !temp.is_right)) {
-			event->is_right = temp.is_right;
-			input_report_key(dev, BTN_RIGHT, temp.is_right);
-		}
-	}
-	input_sync(dev);
+	input_mt_sync_frame(input);
+	/* clickpad: libinput derives left/right from the finger position */
+	input_report_key(input, BTN_LEFT, !!(buttons & 0x03));
+	input_sync(input);
 }
 
-/* ---- OWB frame dispatch (vendor pogo_keyboard_mod_data_process) ---- */
-static void pogo_kbd_dispatch(struct pogo_kbd *kb, const u8 *buf, int len)
+static void pogo_release_all(struct pogo_kbd *kb)
 {
-	/* a valid frame arrived: keyboard is streaming and present */
-	kb->got_data = true;
-	kb->last_rx = jiffies;
-	kb->fail_cycles = 0;
+	static const u8 zeros[POGO_KEY_REPORT_LEN];
 
-	switch (buf[0]) {
-	case OWB_CMD_GENERAL_KEY:
-		pogo_kbd_report_keys(kb, &buf[1]);
+	if (kb->kbd) {
+		pogo_report_keys(kb, zeros);
+		pogo_report_media(kb, zeros);
+	}
+	if (kb->tp) {
+		input_mt_sync_frame(kb->tp);
+		input_report_key(kb->tp, BTN_LEFT, 0);
+		input_sync(kb->tp);
+	}
+}
+
+static void pogo_reset_input_state(struct pogo_kbd *kb)
+{
+	mutex_lock(&kb->input_lock);
+	pogo_release_all(kb);
+	mutex_unlock(&kb->input_lock);
+}
+
+static int pogo_kbd_event(struct input_dev *input, unsigned int type,
+			  unsigned int code, int value)
+{
+	struct pogo_kbd *kb = input_get_drvdata(input);
+
+	if (type != EV_LED || code != LED_CAPSL)
+		return -EINVAL;
+
+	kb->caps_led = !!value;
+	if (!READ_ONCE(kb->quitting))
+		queue_work(kb->workq, &kb->led_work);
+	return 0;
+}
+
+static int pogo_register_inputs(struct pogo_kbd *kb)
+{
+	struct input_dev *kbd, *tp;
+	const char *name;
+	u32 x_mm, y_mm, res;
+	int i, ret;
+
+	name = kb->hw == &pogo_erhai_hw ? "OnePlus Pad 3 Keyboard" :
+					    "Pogo Keyboard";
+	if (kb->brand >= 1 && kb->brand <= kb->hw->num_names)
+		name = kb->hw->names[kb->brand - 1];
+	snprintf(kb->kbd_name, sizeof(kb->kbd_name), "%s", name);
+	if (kb->hw == &pogo_erhai_hw)
+		snprintf(kb->tp_name, sizeof(kb->tp_name),
+			 "OnePlus Pad 3 Touchpad");
+	else
+		snprintf(kb->tp_name, sizeof(kb->tp_name), "%s Touchpad", name);
+
+	kbd = input_allocate_device();
+	tp = input_allocate_device();
+	if (!kbd || !tp) {
+		ret = -ENOMEM;
+		goto err_free;
+	}
+
+	kbd->name = kb->kbd_name;
+	kbd->phys = "pogo/input0";
+	kbd->dev.parent = kb->dev;
+	kbd->id.bustype = BUS_HOST;
+	kbd->id.vendor = 0x22d9;
+	kbd->id.product = 0x3869;
+	kbd->id.version = 0x0010;
+	kbd->event = pogo_kbd_event;
+	input_set_drvdata(kbd, kb);
+	__set_bit(EV_KEY, kbd->evbit);
+	__set_bit(EV_REP, kbd->evbit);
+	__set_bit(EV_LED, kbd->evbit);
+	__set_bit(LED_CAPSL, kbd->ledbit);
+	for (i = 0; i < ARRAY_SIZE(pogo_keycode); i++)
+		if (pogo_keycode[i])
+			__set_bit(pogo_keycode[i], kbd->keybit);
+	for (i = 0; i < ARRAY_SIZE(pogo_media_keys); i++)
+		__set_bit(pogo_media_keys[i].keycode, kbd->keybit);
+	for (i = 0; i < ARRAY_SIZE(pogo_fn_media_keys); i++)
+		__set_bit(pogo_fn_media_keys[i].keycode, kbd->keybit);
+	for (i = 0; i < ARRAY_SIZE(pogo_fn_scancodes); i++)
+		__set_bit(pogo_fn_scancodes[i].keycode, kbd->keybit);
+
+	tp->name = kb->tp_name;
+	tp->phys = "pogo/input1";
+	tp->dev.parent = kb->dev;
+	tp->id.bustype = BUS_HOST;
+	tp->id.vendor = 0x22d9;
+	tp->id.product = 0x3869;
+	tp->id.version = 0x0010;
+	input_set_drvdata(tp, kb);
+	__set_bit(EV_KEY, tp->evbit);
+	__set_bit(BTN_LEFT, tp->keybit);
+	__set_bit(INPUT_PROP_POINTER, tp->propbit);
+	__set_bit(INPUT_PROP_BUTTONPAD, tp->propbit);
+	input_set_abs_params(tp, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX, 0, 0);
+	input_set_abs_params(tp, ABS_MT_POSITION_X, 0, kb->tp_max_x, 0, 0);
+	input_set_abs_params(tp, ABS_MT_POSITION_Y, 0, kb->tp_max_y, 0, 0);
+	input_abs_set_res(tp, ABS_MT_POSITION_X, kb->tp_res_x);
+	input_abs_set_res(tp, ABS_MT_POSITION_Y, kb->tp_res_y);
+	/* standard touchscreen DT properties override the project defaults */
+	touchscreen_parse_properties(tp, true, NULL);
+	if (!device_property_read_u32(kb->dev, "touchscreen-x-mm", &x_mm) &&
+	    !device_property_read_u32(kb->dev, "touchscreen-y-mm", &y_mm) &&
+	    x_mm && y_mm) {
+		res = (input_abs_get_max(tp, ABS_MT_POSITION_X) + 1) / x_mm;
+		input_abs_set_res(tp, ABS_MT_POSITION_X, res);
+		res = (input_abs_get_max(tp, ABS_MT_POSITION_Y) + 1) / y_mm;
+		input_abs_set_res(tp, ABS_MT_POSITION_Y, res);
+	}
+	ret = input_mt_init_slots(tp, POGO_TOUCH_FINGERS,
+				  INPUT_MT_POINTER | INPUT_MT_DROP_UNUSED);
+	if (ret)
+		goto err_free;
+
+	ret = input_register_device(kbd);
+	if (ret)
+		goto err_free;
+	ret = input_register_device(tp);
+	if (ret) {
+		input_unregister_device(kbd);
+		kbd = NULL;
+		goto err_free;
+	}
+
+	mutex_lock(&kb->input_lock);
+	kb->kbd = kbd;
+	kb->tp = tp;
+	mutex_unlock(&kb->input_lock);
+	return 0;
+
+err_free:
+	input_free_device(tp);
+	input_free_device(kbd);
+	return ret;
+}
+
+static void pogo_unregister_inputs(struct pogo_kbd *kb)
+{
+	struct input_dev *kbd, *tp;
+
+	mutex_lock(&kb->input_lock);
+	pogo_release_all(kb);
+	kbd = kb->kbd;
+	tp = kb->tp;
+	kb->kbd = NULL;
+	kb->tp = NULL;
+	memset(kb->old_keys, 0, sizeof(kb->old_keys));
+	memset(kb->old_media, 0, sizeof(kb->old_media));
+	mutex_unlock(&kb->input_lock);
+
+	if (tp)
+		input_unregister_device(tp);
+	if (kbd)
+		input_unregister_device(kbd);
+}
+
+/* ------------------------------------------------------------------------ */
+/* rx path (serdev receive context)                                         */
+
+static void pogo_queue_plug(struct pogo_kbd *kb)
+{
+	if (READ_ONCE(kb->quitting) || READ_ONCE(kb->suspended) ||
+	    kb->wake_in_progress)
+		return;
+
+	kb->wake_in_progress = true;
+	queue_work(kb->workq, &kb->plug_work);
+}
+
+static void pogo_handle_sync(struct pogo_kbd *kb, const u8 *p, unsigned int len)
+{
+	bool replug = false;
+
+	if (len < 2)
+		return;
+
+	if (p[0] == OWB_SYNC_PLUG_IN && p[1] == 0x02 && len >= 9) {
+		kb->brand = p[2];
+		memcpy(kb->mac, &p[3], POGO_MAC_LEN);
+		/* the sync frame carries the MCU touchpad mute state */
+		if (len >= 10)
+			kb->tp_muted = !!p[9];
+		/*
+		 * The MCU repeats this frame until the host has talked to it;
+		 * only a plug-in frame after regular heartbeats is a re-plug.
+		 */
+		replug = kb->connected && kb->hb_seen;
+	} else if (p[0] == OWB_SYNC_HEARTBEAT && p[1] == 0x02 && len >= 10) {
+		kb->brand = p[3];
+		memcpy(kb->mac, &p[4], POGO_MAC_LEN);
+		if (len >= 11)
+			kb->tp_muted = !!p[10];
+		kb->hb_seen = true;
+	}
+
+	if (!kb->connected || replug) {
+		if (replug)
+			pogo_reset_input_state(kb);
+		kb->connected = true;
+		kb->hb_seen = false;
+		kb->wake_acked = false;
+		pogo_queue_plug(kb);
+	}
+}
+
+static void pogo_handle_frame(struct pogo_kbd *kb, const u8 *f, unsigned int n)
+{
+	u8 src = f[1], cmd = f[3], len = f[4];
+	const u8 *payload = &f[OWB_HDR_LEN];
+
+	if (src == OWB_ADDR_PAD) {
+		/* compare the complete framed body, including payload and CRC */
+		if (READ_ONCE(kb->tx_pending) && cmd == kb->tx_cmd) {
+			if (n == kb->tx_expect_len &&
+			    !memcmp(f, kb->tx_expect, kb->tx_expect_len)) {
+				complete(&kb->echo_done);
+			} else {
+				dev_info(kb->dev,
+					 "echo mismatch: n %u expected %u, cmd %02x\n",
+					 n, kb->tx_expect_len, cmd);
+				print_hex_dump(KERN_INFO, "echo rx: ", DUMP_PREFIX_NONE,
+					       32, 1, f, n, false);
+				print_hex_dump(KERN_INFO, "echo tx: ", DUMP_PREFIX_NONE,
+					       32, 1, kb->tx_expect,
+					       kb->tx_expect_len, false);
+			}
+		}
+		return;
+	}
+	if (src != OWB_ADDR_KBD)
+		return;
+
+	kb->last_rx = jiffies;
+
+	/* A key/touch report can also be the first sign of an MCU wake. */
+	if (!kb->connected) {
+		kb->connected = true;
+		kb->hb_seen = false;
+		kb->wake_acked = false;
+		pogo_queue_plug(kb);
+	}
+
+	switch (cmd) {
+	case OWB_CMD_KEYS:
+		if (len < POGO_KEY_REPORT_LEN)
+			break;
+		mutex_lock(&kb->input_lock);
+		if (kb->kbd)
+			pogo_report_keys(kb, payload);
+		mutex_unlock(&kb->input_lock);
 		break;
-	case OWB_CMD_MEDIA_KEY:
-		pogo_kbd_report_mm(kb, &buf[1]);
+	case OWB_CMD_MEDIA_KEYS:
+		if (len < POGO_MEDIA_REPORT_LEN)
+			break;
+		mutex_lock(&kb->input_lock);
+		if (kb->kbd)
+			pogo_report_media(kb, payload);
+		mutex_unlock(&kb->input_lock);
 		break;
 	case OWB_CMD_TOUCHPAD:
-		if (kb->touch_support)
-			pogo_kbd_report_touch(kb, &buf[1]);
+		mutex_lock(&kb->input_lock);
+		if (kb->tp)
+			pogo_report_touchpad(kb, payload, len);
+		mutex_unlock(&kb->input_lock);
 		break;
 	case OWB_CMD_SYNC_UPLOAD:
-		/* power-up (sub 0x01) / heartbeat (sub 0x05): plug-present beacon */
-		if (buf[2] == 0x01)
-			dev_info(kb->dev, "keyboard plug-in (power-up sync)\n");
-		/*
-		 * NFC/RFID front-end inside the keyboard MCU (vendor
-		 * pogo_keyboard_core.c, SYNC_UPLOAD handler): the keyboard senses
-		 * an NFC field (a card/phone held against the folio) and reports
-		 * near (0x07 0xe0) / far (0x08 0xe1). This is a PRESENCE
-		 * detector, not a reader: the MCU protocol also defines an NFC
-		 * enable sub-command (0x3a/0x06) and an NFC data sub-command
-		 * (0x3a/0x07), but no card-data path is implemented anywhere in
-		 * the vendor source, so this cannot feed a PC/SC reader.
-		 */
-		if (buf[2] == 0x07 && buf[3] == 0xe0) {
+		pogo_handle_sync(kb, payload, len);
+		if (len >= 2 && payload[0] == 0x07 && payload[1] == 0xe0 &&
+		    !kb->nfc_status) {
 			kb->nfc_status = 1;
 			dev_info(kb->dev, "nfc card near\n");
 			sysfs_notify(&kb->dev->kobj, NULL, "nfc_status");
-		} else if (buf[2] == 0x08 && buf[3] == 0xe1) {
+		} else if (len >= 2 && payload[0] == 0x08 &&
+			   payload[1] == 0xe1 && kb->nfc_status) {
 			kb->nfc_status = 0;
 			dev_info(kb->dev, "nfc card far\n");
 			sysfs_notify(&kb->dev->kobj, NULL, "nfc_status");
 		}
 		break;
 	default:
+		if (cmd == OWB_CMD_GENERAL_ACK && len >= 4 &&
+		    payload[0] == OWB_GEN_BATTERY_STATUS)
+			kb->battery_level = payload[2];
+
+		if (READ_ONCE(kb->tx_pending) && cmd == kb->tx_cmd + 1 &&
+		    (kb->tx_cmd != OWB_CMD_GENERAL ||
+		     (len >= 1 && payload[0] == kb->tx_response_sub))) {
+			/* reply layout for callers: cmd, len, payload */
+			kb->resp_len = min_t(unsigned int, len + 2, sizeof(kb->resp));
+			memcpy(kb->resp, &f[3], kb->resp_len);
+			complete(&kb->resp_done);
+		} else {
+			dev_dbg(kb->dev, "unhandled frame cmd 0x%02x len %u\n",
+				cmd, len);
+		}
 		break;
 	}
 }
 
-/* ---- OWB validity check (vendor pogo_keyboard_data_is_valid) ----
- * recv_buf layout: [F1, src, dst, maincmd, len, data..., crc_hi, crc_lo, FE, AA, AA]
- */
-static bool pogo_kbd_frame_valid(struct pogo_kbd *kb, const u8 *buf, int len)
+static void pogo_rx_frame_done(struct pogo_kbd *kb)
 {
-	u8 flag;
-	u16 crc;
+	const u8 *f = kb->rx_buf;
+	unsigned int n = kb->rx_len;
+	u16 crc = (f[n - 5] << 8) | f[n - 4];
 
-	if (len < 5)
-		return false;
-	flag = buf[2];
-	if (flag != OWB_ADDR_KEYBOARD && flag != OWB_ADDR_PAD)
-		return false;
-	crc = (buf[len - 5] << 8) | buf[len - 4];
-	return crc == owb_crc16(buf, len - 5, kb->crc_init);
+	if (f[n - 3] != OWB_END || f[n - 2] != OWB_TAIL_SYNC ||
+	    f[n - 1] != OWB_TAIL_SYNC) {
+		dev_dbg(kb->dev, "bad frame trailer\n");
+		return;
+	}
+	if (crc != owb_crc16(f, n - 5)) {
+		dev_dbg(kb->dev, "bad crc %04x\n", crc);
+		return;
+	}
+	pogo_handle_frame(kb, f, n);
 }
 
-/* ---- OWB receive state machine (vendor pogo_keyboard_recv) ----
- * Persistent state in @kb so frames may span multiple serdev callbacks.
- */
-static void pogo_kbd_recv(struct pogo_kbd *kb, const u8 *buf, size_t len)
+static void pogo_rx_byte(struct pogo_kbd *kb, u8 c)
 {
-	size_t i;
-
-	for (i = 0; i < len; i++) {
-		u8 rx = buf[i];
-
-		if (rx == OWB_HEAD_SYNC) {
-			kb->head_sync_cnt++;
-		} else if (rx == OWB_START_CODE || rx == OWB_REPEAT_CODE) {
-			if (kb->head_sync_cnt >= 4) {
-				kb->idx = 0;
-				kb->recv_start = true;
-			}
-			kb->head_sync_cnt = 0;
-		} else {
-			kb->head_sync_cnt = 0;
+	if (!kb->in_frame) {
+		if (c == OWB_HEAD_SYNC) {
+			kb->sync_cnt++;
+			return;
 		}
+		if ((c == OWB_START || c == OWB_START_REPEAT) &&
+		    kb->sync_cnt >= 4) {
+			kb->in_frame = true;
+			kb->rx_len = 0;
+			kb->rx_expected = 0;
+			kb->rx_buf[kb->rx_len++] = c;
+		}
+		kb->sync_cnt = 0;
+		return;
+	}
 
-		if (kb->recv_start) {
-			if (kb->idx >= OWB_BUF_SIZE) {
-				kb->idx = 0;
-				kb->recv_start = false;
-				continue;
-			}
-			kb->recv_buf[kb->idx++] = rx;
+	kb->rx_buf[kb->rx_len++] = c;
 
-			if (kb->idx >= 3 &&
-			    kb->recv_buf[kb->idx - 1] == OWB_TAIL_SYNC &&
-			    kb->recv_buf[kb->idx - 2] == OWB_TAIL_SYNC &&
-			    kb->recv_buf[kb->idx - 3] == OWB_END_CODE) {
-				kb->recv_start = false;
-				if (kb->idx > 6 &&
-				    pogo_kbd_frame_valid(kb, kb->recv_buf, kb->idx)) {
-					/* strip [F1,src,dst] head + [FE,AA,AA] tail */
-					pogo_kbd_dispatch(kb, &kb->recv_buf[3],
-							  kb->idx - 6);
-				} else {
-					kb->rx_bad++;
-				}
-				kb->rx_frames++;
-				kb->idx = 0;
-			}
+	if (kb->rx_len == OWB_HDR_LEN) {
+		kb->rx_expected = OWB_HDR_LEN + c + OWB_TRAILER_LEN;
+		if (kb->rx_expected > sizeof(kb->rx_buf)) {
+			kb->in_frame = false;
+			return;
 		}
 	}
+	if (!kb->rx_expected || kb->rx_len < kb->rx_expected)
+		return;
+
+	kb->in_frame = false;
+	pogo_rx_frame_done(kb);
 }
 
-static size_t pogo_kbd_receive_buf(struct serdev_device *serdev,
-				   const u8 *buf, size_t count)
+static size_t pogo_receive_buf(struct serdev_device *serdev, const u8 *data,
+			       size_t count)
 {
 	struct pogo_kbd *kb = serdev_device_get_drvdata(serdev);
+	size_t i;
 
-	pogo_kbd_recv(kb, buf, count);
+	/* teardown: no new work off the RX path once remove started */
+	if (READ_ONCE(kb->quitting))
+		return 0;
+
+	print_hex_dump_debug("pogo rx: ", DUMP_PREFIX_NONE, 32, 1, data, count, false);
+	for (i = 0; i < count; i++)
+		pogo_rx_byte(kb, data[i]);
 	return count;
 }
 
-static const struct serdev_device_ops pogo_kbd_serdev_ops = {
-	.receive_buf = pogo_kbd_receive_buf,
+static const struct serdev_device_ops pogo_serdev_ops = {
+	.receive_buf = pogo_receive_buf,
 	.write_wakeup = serdev_device_write_wakeup,
 };
 
-/* ---- input device setup ---- */
-static int pogo_kbd_register_kbd(struct pogo_kbd *kb)
+/* ------------------------------------------------------------------------ */
+/* power / attach state machine (process context)                           */
+
+static void pogo_wake_irq_enable(struct pogo_kbd *kb, bool enable)
 {
-	struct input_dev *dev;
-	int i;
-
-	dev = devm_input_allocate_device(kb->dev);
-	if (!dev)
-		return -ENOMEM;
-
-	dev->name = "OnePlus Pad 3 Keyboard";
-	dev->phys = "pogo-kbd/input0";
-	dev->id.bustype = BUS_HOST;
-	dev->id.vendor = 0x22d9;
-	dev->id.product = 0x3869;
-	dev->id.version = 0x0010;
-
-	__set_bit(EV_KEY, dev->evbit);
-	__set_bit(EV_LED, dev->evbit);
-	__set_bit(LED_CAPSL, dev->ledbit);
-	__set_bit(KEY_TOUCHPAD_TOGGLE, dev->keybit);
-
-	for (i = 0; i < KEYBOARD_NUM_KEYS; i++)
-		if (pogo_keymap[i] && pogo_keymap[i] != unk)
-			__set_bit(pogo_keymap[i], dev->keybit);
-	for (i = 0; i < KEYBOARD_MM_NUM_KEYS; i++)
-		if (mm_keymap[i][1] && mm_keymap[i][1] != unk)
-			__set_bit(mm_keymap[i][1], dev->keybit);
-
-	for (i = 0; i < ARRAY_SIZE(pogo_fn_remap); i++)
-		__set_bit(pogo_fn_remap[i][1], dev->keybit);
-
-	kb->kbd = dev;
-	return input_register_device(dev);
+	if (enable == kb->wake_irq_enabled)
+		return;
+	if (enable) {
+		/*
+		 * Update the state before enabling: the ISR may fire on
+		 * another CPU the moment enable_irq() runs and flip the
+		 * state to false; assigning after enable_irq() would
+		 * clobber that and desynchronise software and hardware.
+		 */
+		kb->wake_irq_enabled = true;
+		enable_irq(kb->wake_irq);
+	} else {
+		/* disable_irq() waits for a running ISR before returning */
+		disable_irq(kb->wake_irq);
+		kb->wake_irq_enabled = false;
+	}
 }
 
-static int pogo_kbd_register_touchpad(struct pogo_kbd *kb)
+static void pogo_power_on(struct pogo_kbd *kb)
 {
-	struct input_dev *dev;
+	dev_dbg(kb->dev, "power on\n");
+	mutex_lock(&kb->state_lock);
+	kb->connected = false;
+	kb->hb_seen = false;
+	kb->wake_acked = false;
+	kb->battery_level = -1;
+	kb->last_rx = jiffies;
+	kb->powered = true;
+	mutex_unlock(&kb->state_lock);
+	gpiod_set_value_cansleep(kb->power_gpio, 1);
+	kb->rail_on = jiffies;
+	mod_delayed_work(kb->workq, &kb->hb_work,
+			 msecs_to_jiffies(POGO_HB_POLL_MS));
+}
+
+static void pogo_publish_attached(struct pogo_kbd *kb, bool attached)
+{
+	if (kb->attached == attached)
+		return;
+
+	kb->attached = attached;
+	sysfs_notify(&kb->dev->kobj, NULL, "attached");
+	kobject_uevent(&kb->dev->kobj, KOBJ_CHANGE);
+}
+
+static void pogo_disconnect(struct pogo_kbd *kb)
+{
+	bool was_connected;
+	bool nfc_was_near;
+
+	mutex_lock(&kb->state_lock);
+	was_connected = kb->connected;
+	nfc_was_near = kb->nfc_status;
+	kb->connected = false;
+	kb->hb_seen = false;
+	kb->wake_acked = false;
+	kb->nfc_status = 0;
+	mutex_unlock(&kb->state_lock);
+
+	if (was_connected)
+		dev_info(kb->dev, "keyboard detached\n");
+	if (nfc_was_near)
+		sysfs_notify(&kb->dev->kobj, NULL, "nfc_status");
+
+	/*
+	 * Unregister whenever the devices exist, not only when connected:
+	 * pogo_plug_work() can race a disconnect and register them after
+	 * this function already ran once, and pogo_remove() relies on this
+	 * to release them.  No-op when already unregistered.
+	 */
+	pogo_unregister_inputs(kb);
+	pogo_publish_attached(kb, false);
+}
+
+static void pogo_power_off(struct pogo_kbd *kb)
+{
+	mutex_lock(&kb->state_lock);
+	kb->powered = false;
+	mutex_unlock(&kb->state_lock);
+
+	dev_dbg(kb->dev, "power off\n");
+	gpiod_set_value_cansleep(kb->power_gpio, 0);
+	pogo_disconnect(kb);
+}
+
+static void pogo_detect_work(struct work_struct *work)
+{
+	struct pogo_kbd *kb = container_of(work, struct pogo_kbd,
+					   detect_work.work);
+	unsigned long deadline;
+
+	if (READ_ONCE(kb->quitting) || READ_ONCE(kb->suspended))
+		return;
+
+	if (!kb->powered) {
+		pogo_power_on(kb);
+		/* return here in POGO_PROBE_ON_MS to start probing */
+		queue_delayed_work(kb->workq, &kb->detect_work,
+				   msecs_to_jiffies(POGO_PROBE_ON_MS));
+		return;
+	}
+
+	if (kb->connected) {
+		pogo_wake_irq_enable(kb, true);
+		return;
+	}
+
+	/*
+	 * Erhai cannot use the other boards' rail-off detect scheme: with the
+	 * rail off GPIO96 stays low even when the keyboard is clipped.  Keep
+	 * probing instead.  The keyboard MCU only starts its plug-in sync
+	 * stream on a power-on edge: measured on the Pad 3, re-clipping with
+	 * the rail held high leaves the MCU silent until the rail is cycled.
+	 */
+	if (!gpiod_get_value_cansleep(kb->power_gpio)) {
+		gpiod_set_value_cansleep(kb->power_gpio, 1);
+		kb->rail_on = jiffies;
+		queue_delayed_work(kb->workq, &kb->detect_work,
+				   msecs_to_jiffies(POGO_PROBE_ON_MS));
+		return;
+	}
+
+	/*
+	 * Leave the rail up long enough for the MCU to boot and announce
+	 * itself; cycling it earlier would abort the sync sequence.
+	 */
+	deadline = kb->rail_on + msecs_to_jiffies(POGO_PROBE_ON_MS);
+	if (time_before(jiffies, deadline)) {
+		queue_delayed_work(kb->workq, &kb->detect_work,
+				   deadline - jiffies);
+		return;
+	}
+
+	gpiod_set_value_cansleep(kb->power_gpio, 0);
+	queue_delayed_work(kb->workq, &kb->detect_work,
+			   msecs_to_jiffies(POGO_RAIL_OFF_MS));
+}
+
+static void pogo_hb_work(struct work_struct *work)
+{
+	struct pogo_kbd *kb = container_of(work, struct pogo_kbd, hb_work.work);
+	unsigned int timeout = kb->hb_seen || kb->wake_acked ?
+			       POGO_HB_TIMEOUT_MS : POGO_BOOT_TIMEOUT_MS;
+
+	if (!kb->powered || READ_ONCE(kb->quitting) ||
+	    READ_ONCE(kb->suspended))
+		return;
+
+	if (kb->connected &&
+	    (!kb->hb_seen || !kb->wake_acked || !kb->kbd) &&
+	    !kb->wake_in_progress)
+		pogo_queue_plug(kb);
+
+	if (kb->connected &&
+	    time_after_eq(jiffies, kb->last_rx + msecs_to_jiffies(timeout))) {
+		dev_info(kb->dev, "heartbeat lost\n");
+		pogo_disconnect(kb);
+		/*
+		 * Start the rail probe: a still-clipped MCU gets a fresh
+		 * power-on, and a re-clipped one is picked up within a cycle.
+		 */
+		queue_delayed_work(kb->workq, &kb->detect_work, 0);
+	}
+
+	queue_delayed_work(kb->workq, &kb->hb_work,
+			      msecs_to_jiffies(kb->connected ?
+					       POGO_HB_POLL_MS : POGO_HB_IDLE_MS));
+}
+
+static void pogo_plug_work(struct work_struct *work)
+{
+	struct pogo_kbd *kb = container_of(work, struct pogo_kbd, plug_work);
 	int ret;
 
-	dev = devm_input_allocate_device(kb->dev);
-	if (!dev)
-		return -ENOMEM;
+	if (READ_ONCE(kb->quitting) || READ_ONCE(kb->suspended) ||
+	    !kb->powered || !kb->connected) {
+		kb->wake_in_progress = false;
+		return;
+	}
 
-	dev->name = "OnePlus Pad 3 Touchpad";
-	dev->phys = "pogo-kbd/input1";
-	dev->id.bustype = BUS_HOST;
-	dev->id.vendor = 0x22d9;
-	dev->id.product = 0x3869;
-	dev->id.version = 0x0010;
+	if (!kb->kbd) {
+		ret = pogo_register_inputs(kb);
+		if (ret) {
+			dev_err(kb->dev, "failed to register input devices: %d\n",
+				ret);
+			kb->wake_in_progress = false;
+			return;
+		}
+		/*
+		 * A disconnect may have raced the registration: it could have
+		 * run before kb->kbd was assigned and therefore could not
+		 * unregister. Re-check under state_lock and undo.
+		 */
+		mutex_lock(&kb->state_lock);
+		if (!kb->powered || !kb->connected) {
+			mutex_unlock(&kb->state_lock);
+			pogo_disconnect(kb);
+			kb->wake_in_progress = false;
+			return;
+		}
+		pogo_publish_attached(kb, true);
+		mutex_unlock(&kb->state_lock);
+		dev_info(kb->dev, "keyboard attached: %s (brand %u, mac %pM)\n",
+			 kb->kbd_name, kb->brand, kb->mac);
+	}
 
-	__set_bit(EV_KEY, dev->evbit);
-	__set_bit(EV_ABS, dev->evbit);
-	__set_bit(BTN_TOUCH, dev->keybit);
-	__set_bit(BTN_LEFT, dev->keybit);
-	__set_bit(BTN_RIGHT, dev->keybit);
-	__set_bit(BTN_TOOL_FINGER, dev->keybit);
-	__set_bit(BTN_TOOL_DOUBLETAP, dev->keybit);
-	__set_bit(BTN_TOOL_TRIPLETAP, dev->keybit);
-	__set_bit(BTN_TOOL_QUADTAP, dev->keybit);
-	__set_bit(BTN_TOOL_QUINTTAP, dev->keybit);
-	__set_bit(INPUT_PROP_POINTER, dev->propbit);
-	__set_bit(INPUT_PROP_BUTTONPAD, dev->propbit);
-
-	input_set_abs_params(dev, ABS_MT_POSITION_X, 0, kb->tp_x_max, 0, 0);
-	input_set_abs_params(dev, ABS_MT_POSITION_Y, 0, kb->tp_y_max, 0, 0);
-	input_set_abs_params(dev, ABS_MT_TOUCH_MAJOR, 0, 100, 0, 0);
-	input_set_abs_params(dev, ABS_MT_TOUCH_MINOR, 0, 100, 0, 0);
-	input_abs_set_res(dev, ABS_MT_POSITION_X, kb->tp_x_res);
-	input_abs_set_res(dev, ABS_MT_POSITION_Y, kb->tp_y_res);
-
-	ret = input_mt_init_slots(dev, TOUCH_FINGER_MAX, INPUT_MT_POINTER);
-	if (ret)
-		return ret;
-
-	kb->touchpad = dev;
-	return input_register_device(dev);
+	/*
+	 * Report the host as awake: this is what moves the MCU from the
+	 * repeated plug-in sync frames to regular heartbeats. Then restore
+	 * the host side state on the (possibly re-plugged) MCU. The heartbeat
+	 * worker retries a rejected or missing ACK.
+	 */
+	if (kb->hw->features & POGO_FEAT_WAKE_NOTIFY) {
+		ret = pogo_set_sleep(kb, false);
+		kb->wake_acked = !ret;
+		if (ret)
+			dev_warn(kb->dev, "wake notify failed: %d\n", ret);
+	} else {
+		kb->wake_acked = true;
+	}
+	pogo_set_leds(kb);
+	if (kb->brightness)
+		pogo_set_general(kb, OWB_GEN_BRIGHTNESS, kb->brightness);
+	kb->wake_in_progress = false;
 }
 
-/*
- * sysfs: live keyboard-attached state ("1" while the OWB stream is alive).
- * Read by erhai-pogo-osk.py and the erhai-sensors GNOME extension.
- *
- * NOTE: this driver deliberately does NOT create a SW_TABLET_MODE input
- * switch — being a tablet is a property of the pad, not of whatever (if
- * any) keyboard is clipped onto it. The pinned tablet-mode switch that
- * keeps mutter's touch mode (and thus its rotation machinery) active is
- * provided by the erhai-tablet-mode service in oneplus-erhai-sensors
- * (virtual uinput device). Whether display rotation is actually applied
- * is gated in userspace: the erhai-sensors GNOME extension forces gsd's
- * orientation-lock on keyboard attach (user preference saved) and
- * recovers it on detach — and the user may freely re-enable rotation
- * while the keyboard stays attached.
- *
- * libinput's touchpad suspension while a tablet-mode switch is active
- * does not bite because the pogo touchpad is tagged
- * ID_INPUT_TOUCHPAD_INTEGRATION=external by a udev rule shipped in
- * oneplus-erhai-desktop (also enables disable-while-typing against the
- * folio keyboard via the matching libinput quirk file).
- */
+/* ------------------------------------------------------------------------ */
+/* keyboard backlight as a LED class device (picked up by UPower/GNOME)    */
+
+static int pogo_backlight_set(struct led_classdev *cdev, enum led_brightness value)
+{
+	struct pogo_kbd *kb = container_of(cdev, struct pogo_kbd, backlight);
+
+	kb->brightness = value;
+	/* when detached just remember the level; plug_work restores it */
+	if (!kb->connected)
+		return 0;
+	return pogo_set_general(kb, OWB_GEN_BRIGHTNESS, value);
+}
+
+static int pogo_register_backlight(struct pogo_kbd *kb)
+{
+	struct led_init_data init_data = {
+		/* no colour: yields "pogo-keyboard::kbd_backlight" */
+		.default_label = ":" LED_FUNCTION_KBD_BACKLIGHT,
+		.devicename = "pogo-keyboard",
+	};
+
+	kb->backlight.max_brightness = POGO_BACKLIGHT_MAX;
+	kb->backlight.brightness_set_blocking = pogo_backlight_set;
+	kb->backlight.flags = LED_CORE_SUSPENDRESUME;
+
+	return devm_led_classdev_register_ext(kb->dev, &kb->backlight, &init_data);
+}
+
+static void pogo_led_work(struct work_struct *work)
+{
+	struct pogo_kbd *kb = container_of(work, struct pogo_kbd, led_work);
+
+	if (kb->connected && !READ_ONCE(kb->quitting) &&
+	    !READ_ONCE(kb->suspended))
+		pogo_set_leds(kb);
+}
+
+static irqreturn_t pogo_wake_isr(int irq, void *data)
+{
+	struct pogo_kbd *kb = data;
+
+	/* the wire carries UART traffic once powered; stay quiet until then */
+	disable_irq_nosync(irq);
+	kb->wake_irq_enabled = false;
+	if (!READ_ONCE(kb->quitting))
+		mod_delayed_work(kb->workq, &kb->detect_work,
+				 msecs_to_jiffies(POGO_DETECT_DEBOUNCE_MS));
+	return IRQ_HANDLED;
+}
+
+/* ------------------------------------------------------------------------ */
+/* sysfs: keyboard battery and link state                                   */
+
+static ssize_t battery_level_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct pogo_kbd *kb = dev_get_drvdata(dev);
+
+	if (!kb->connected)
+		return -ENODEV;
+	/* only keyboards with a battery push 0x0E status frames */
+	if (kb->battery_level < 0)
+		return -ENODATA;
+	return sysfs_emit(buf, "%d\n", kb->battery_level);
+}
+static DEVICE_ATTR_RO(battery_level);
+
 static ssize_t attached_show(struct device *dev,
 			     struct device_attribute *attr, char *buf)
 {
@@ -761,11 +1436,6 @@ static ssize_t attached_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(attached);
 
-/*
- * sysfs: keyboard NFC/RFID presence ("1" while a card/phone NFC field is
- * sensed against the folio keyboard, "0" otherwise). Presence only — see the
- * SYNC_UPLOAD dispatch for why this cannot act as a PC/SC reader.
- */
 static ssize_t nfc_status_show(struct device *dev,
 			       struct device_attribute *attr, char *buf)
 {
@@ -775,99 +1445,60 @@ static ssize_t nfc_status_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(nfc_status);
 
-static const struct attribute_group pogo_kbd_attr_group = {
-	.attrs = (struct attribute *[]){ &dev_attr_attached.attr,
-					 &dev_attr_nfc_status.attr, NULL },
+static struct attribute *pogo_attrs[] = {
+	&dev_attr_battery_level.attr,
+	&dev_attr_attached.attr,
+	&dev_attr_nfc_status.attr,
+	NULL
 };
+ATTRIBUTE_GROUPS(pogo);
 
-#define POGO_OFF_MS		1000	/* rail-off time to force a keyboard reset */
-#define POGO_DEEP_OFF_MS	3000	/* longer rail-off for the periodic deep reset */
-#define POGO_DEEP_CYCLES	20	/* deep reset every Nth failed cycle */
-#define POGO_POLL_MS		3000	/* keepalive / detect cadence */
-#define POGO_RX_TIMEOUT_MS	6000	/* no frame this long => detached */
-#define POGO_BACKOFF_CYCLES	8	/* slow down after this many empty cycles */
-#define POGO_BACKOFF_MS		5000	/* idle poll cadence (short: snappy attach) */
+/* ------------------------------------------------------------------------ */
+/* probe / remove                                                           */
 
-/*
- * Self-healing power/detect poll (no plug IRQ — gpio96 floats and storms when
- * the keyboard is off).
- *
- * The keyboard only starts streaming after a clean power-up edge; if it was
- * left powered by a prior OS (Android across a warm reboot) it sits idle until
- * the rail is actually cycled. So while no frames are arriving, power-cycle the
- * rail (off long enough to reset, then on) once per poll until the keyboard
- * answers. Once it is streaming, its ~2 s heartbeat keeps last_rx fresh and we
- * just monitor; if it later stops (unplugged), we resume cycling — which makes
- * detach/reattach self-heal. Backs off to a slow poll when nothing is attached.
- *
- * Runs in a workqueue, so the rail-off sleep here is fine.
- */
-static void pogo_kbd_poll_work(struct work_struct *work)
+static int pogo_parse_dt(struct pogo_kbd *kb)
 {
-	struct pogo_kbd *kb = container_of(work, struct pogo_kbd, poll_work.work);
-	unsigned long delay = POGO_POLL_MS;
-	bool alive = kb->got_data &&
-		     time_before(jiffies,
-				 kb->last_rx + msecs_to_jiffies(POGO_RX_TIMEOUT_MS));
+	struct device *dev = kb->dev;
+	u32 xy[2];
 
-	/* Track the keyboard stream state for the "attached" sysfs attribute
-	 * (userspace rotation gating + OSK watcher). The stream only starts
-	 * after the detect poll powers the keyboard, so it starts down. */
-	if (kb->attached != alive) {
-		kb->attached = alive;
-		dev_info(kb->dev, "keyboard %s\n", alive ? "attached" : "detached");
-		/*
-		 * Emit a CHANGE uevent so udev/systemd can react to the edge
-		 * (71-erhai-folio-udev.rules starts/stops the fold watcher).
-		 * Previously only the sysfs attribute flipped and userspace had
-		 * to poll it (erhai-folio-gate.service).
-		 */
-		kobject_uevent(&kb->dev->kobj, KOBJ_CHANGE);
+	kb->tp_max_x = kb->hw->tp_max_x;
+	kb->tp_max_y = kb->hw->tp_max_y;
+	kb->tp_res_x = kb->hw->tp_res_x;
+	kb->tp_res_y = kb->hw->tp_res_y;
+	if (!device_property_read_u32_array(dev, "touchpad-xy-max", xy, 2)) {
+		kb->tp_max_x = xy[0];
+		kb->tp_max_y = xy[1];
+	}
+	if (!device_property_read_u32_array(dev, "touchpad-xy-resolution",
+					    xy, 2)) {
+		kb->tp_res_x = xy[0];
+		kb->tp_res_y = xy[1];
 	}
 
-	if (!alive) {
-		if (kb->got_data)
-			dev_info(kb->dev, "keyboard stream lost; re-detecting\n");
-		kb->got_data = false;
+	kb->power_gpio = devm_gpiod_get(dev, "power", GPIOD_OUT_HIGH);
+	if (IS_ERR(kb->power_gpio))
+		return dev_err_probe(dev, PTR_ERR(kb->power_gpio), "power gpio\n");
 
-		/*
-		 * Diagnostics for the "attached but never recognised" state:
-		 * completed OWB frames with bad CRC mean the OWB line is alive
-		 * and the keyboard is streaming garbage (rebooting, or noise),
-		 * while total frame silence means it is not powered at all.
-		 */
-		if (kb->rx_frames != kb->rx_frames_mark)
-			dev_info(kb->dev,
-				 "detect: %u OWB frames since last poll (%u bad CRC)\n",
-				 kb->rx_frames - kb->rx_frames_mark,
-				 kb->rx_bad - kb->rx_bad_mark);
-		kb->rx_frames_mark = kb->rx_frames;
-		kb->rx_bad_mark = kb->rx_bad;
+	kb->tx_en_gpio = devm_gpiod_get(dev, "tx-enable", GPIOD_OUT_LOW);
+	if (IS_ERR(kb->tx_en_gpio))
+		return dev_err_probe(dev, PTR_ERR(kb->tx_en_gpio),
+				     "tx-enable gpio\n");
 
-		/* drop any partial frame across the rail bounce */
-		kb->recv_start = false;
-		kb->idx = 0;
-		kb->head_sync_cnt = 0;
+	kb->wake_gpio = devm_gpiod_get(dev, "wake", GPIOD_IN);
+	if (IS_ERR(kb->wake_gpio))
+		return dev_err_probe(dev, PTR_ERR(kb->wake_gpio), "wake gpio\n");
 
-		/* power-cycle to (re)detect; periodic deep reset for a wedged keyboard */
-		gpiod_set_value_cansleep(kb->power_gpio, 0);
-		msleep(kb->fail_cycles &&
-		       kb->fail_cycles % POGO_DEEP_CYCLES == 0 ?
-		       POGO_DEEP_OFF_MS : POGO_OFF_MS);
-		gpiod_set_value_cansleep(kb->power_gpio, 1);
+	kb->wake_irq = gpiod_to_irq(kb->wake_gpio);
+	if (kb->wake_irq < 0)
+		return dev_err_probe(dev, kb->wake_irq, "wake irq\n");
 
-		if (kb->fail_cycles++ > POGO_BACKOFF_CYCLES)
-			delay = POGO_BACKOFF_MS;	/* nothing attached — relax */
-	}
-
-	schedule_delayed_work(&kb->poll_work, msecs_to_jiffies(delay));
+	return 0;
 }
 
-static int pogo_kbd_probe(struct serdev_device *serdev)
+static int pogo_probe(struct serdev_device *serdev)
 {
 	struct device *dev = &serdev->dev;
 	struct pogo_kbd *kb;
-	u32 xy[2];
 	int ret;
 
 	kb = devm_kzalloc(dev, sizeof(*kb), GFP_KERNEL);
@@ -876,107 +1507,190 @@ static int pogo_kbd_probe(struct serdev_device *serdev)
 
 	kb->serdev = serdev;
 	kb->dev = dev;
-	kb->crc_init = OWB_CRC_INIT;
+	kb->hw = device_get_match_data(dev);
+	kb->battery_level = -1;
+	mutex_init(&kb->io_lock);
+	mutex_init(&kb->input_lock);
+	mutex_init(&kb->state_lock);
+	init_completion(&kb->echo_done);
+	init_completion(&kb->resp_done);
+	INIT_DELAYED_WORK(&kb->detect_work, pogo_detect_work);
+	INIT_DELAYED_WORK(&kb->hb_work, pogo_hb_work);
+	INIT_WORK(&kb->plug_work, pogo_plug_work);
+	INIT_WORK(&kb->led_work, pogo_led_work);
+	INIT_WORK(&kb->tp_work, pogo_tp_work);
 	serdev_device_set_drvdata(serdev, kb);
-	INIT_DELAYED_WORK(&kb->poll_work, pogo_kbd_poll_work);
 
-	/* touchpad geometry (touchpad-xy-max / -resolution) */
-	if (!of_property_read_u32_array(dev->of_node, "touchpad-xy-max", xy, 2)) {
-		kb->touch_support = true;
-		kb->tp_x_max = xy[0];
-		kb->tp_y_max = xy[1];
-		if (of_property_read_u32_array(dev->of_node,
-					       "touchpad-xy-resolution", xy, 2) == 0) {
-			kb->tp_x_res = xy[0];
-			kb->tp_y_res = xy[1];
+	ret = pogo_parse_dt(kb);
+	if (ret)
+		return ret;
+
+	kb->workq = alloc_ordered_workqueue(dev_name(dev), 0);
+	if (!kb->workq)
+		return -ENOMEM;
+
+	serdev_device_set_client_ops(serdev, &pogo_serdev_ops);
+	ret = serdev_device_open(serdev);
+	if (ret) {
+		ret = dev_err_probe(dev, ret, "failed to open serdev\n");
+		goto err_shutdown;
+	}
+	kb->serdev_opened = true;
+
+	ret = serdev_device_set_baudrate(serdev, POGO_BAUD);
+	if (ret != POGO_BAUD)
+		dev_warn(dev, "baudrate set to %d instead of %d\n", ret, POGO_BAUD);
+	serdev_device_set_flow_control(serdev, false);
+	ret = serdev_device_set_parity(serdev, SERDEV_PARITY_NONE);
+	if (ret) {
+		ret = dev_err_probe(dev, ret, "failed to set parity\n");
+		goto err_shutdown;
+	}
+
+	if (kb->hw->features & POGO_FEAT_BACKLIGHT) {
+		ret = pogo_register_backlight(kb);
+		if (ret) {
+			ret = dev_err_probe(dev, ret, "failed to register backlight\n");
+			goto err_shutdown;
 		}
 	}
 
-	/*
-	 * power-enable (gpio85): keep the keyboard rail OFF for now. We power
-	 * it on only once serdev is open (below), and power-cycle it so the
-	 * keyboard re-runs its init and re-sends the power-up sync burst even
-	 * if it was left powered by a prior OS (Android) — otherwise it streams
-	 * nothing until a manual power cycle.
-	 */
-	kb->power_gpio = devm_gpiod_get(dev, "power", GPIOD_OUT_LOW);
-	if (IS_ERR(kb->power_gpio))
-		return dev_err_probe(dev, PTR_ERR(kb->power_gpio),
-				     "failed to get power gpio\n");
-
-	/* tx-enable buffer (gpio83): low = receive mode (v1 is RX-only) */
-	kb->txen_gpio = devm_gpiod_get(dev, "tx-enable", GPIOD_OUT_LOW);
-	if (IS_ERR(kb->txen_gpio))
-		return dev_err_probe(dev, PTR_ERR(kb->txen_gpio),
-				     "failed to get tx-enable gpio\n");
-
-	/*
-	 * wake/plug-detect (gpio96): consumed so the DT pin is owned, but NOT
-	 * used as an IRQ — it floats and edge-storms when the keyboard is off,
-	 * which corrupts detection. Plug/unplug is handled by the keepalive poll.
-	 */
-	kb->wake_gpio = devm_gpiod_get_optional(dev, "wake", GPIOD_IN);
-	if (IS_ERR(kb->wake_gpio))
-		return dev_err_probe(dev, PTR_ERR(kb->wake_gpio),
-				     "failed to get wake gpio\n");
-
-	ret = pogo_kbd_register_kbd(kb);
-	if (ret)
-		return dev_err_probe(dev, ret, "register keyboard failed\n");
-	if (kb->touch_support) {
-		ret = pogo_kbd_register_touchpad(kb);
-		if (ret)
-			return dev_err_probe(dev, ret, "register touchpad failed\n");
+	ret = devm_request_irq(dev, kb->wake_irq, pogo_wake_isr,
+			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+			       IRQF_NO_AUTOEN, dev_name(dev), kb);
+	if (ret) {
+		ret = dev_err_probe(dev, ret, "failed to request wake irq\n");
+		goto err_shutdown;
 	}
 
-	ret = devm_device_add_group(dev, &pogo_kbd_attr_group);
-	if (ret)
-		return dev_err_probe(dev, ret, "create sysfs attributes failed\n");
+	/* evaluate the current attach state; enables the irq when idle */
+	queue_delayed_work(kb->workq, &kb->detect_work,
+			      msecs_to_jiffies(POGO_DETECT_DEBOUNCE_MS));
 
-	serdev_device_set_client_ops(serdev, &pogo_kbd_serdev_ops);
-	ret = devm_serdev_device_open(dev, serdev);
-	if (ret)
-		return dev_err_probe(dev, ret, "serdev open failed\n");
-
-	serdev_device_set_baudrate(serdev, 921600);
-	serdev_device_set_flow_control(serdev, false);
-	serdev_device_set_parity(serdev, SERDEV_PARITY_NONE);
-
-	/*
-	 * The rail was forced off at gpiod_get (GPIOD_OUT_LOW). serdev is now
-	 * listening; kick off the keepalive/detect poll (it sleeps for the
-	 * rail-off time, so it must not run inline here).
-	 */
-	schedule_delayed_work(&kb->poll_work, msecs_to_jiffies(200));
-
-	dev_info(dev, "OnePlus pogo keyboard ready (921600 8N1, touchpad %ux%u)\n",
-		 kb->tp_x_max, kb->tp_y_max);
+	dev_info(dev, "pogo keyboard link ready (wake irq %d)\n", kb->wake_irq);
 	return 0;
+
+err_shutdown:
+	WRITE_ONCE(kb->quitting, true);
+	cancel_delayed_work_sync(&kb->detect_work);
+	cancel_delayed_work_sync(&kb->hb_work);
+	cancel_work_sync(&kb->plug_work);
+	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
+	if (kb->serdev_opened)
+		serdev_device_close(serdev);
+	pogo_power_off(kb);
+	destroy_workqueue(kb->workq);
+	return ret;
 }
 
-static void pogo_kbd_remove(struct serdev_device *serdev)
+static void pogo_remove(struct serdev_device *serdev)
 {
 	struct pogo_kbd *kb = serdev_device_get_drvdata(serdev);
 
-	cancel_delayed_work_sync(&kb->poll_work);
-	gpiod_set_value_cansleep(kb->power_gpio, 0);
+	/*
+	 * Stop the world first: with quitting set, the RX path and the
+	 * works stop queueing each other, so the cancels below cannot be
+	 * undone again.  The wake IRQ is disabled (and any in-flight ISR
+	 * finished) before detect_work is cancelled.
+	 */
+	WRITE_ONCE(kb->quitting, true);
+	pogo_wake_irq_enable(kb, false);
+	cancel_delayed_work_sync(&kb->detect_work);
+	cancel_delayed_work_sync(&kb->hb_work);
+	cancel_work_sync(&kb->plug_work);
+	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
+
+	/* stop RX before unplugging the ordered workqueue */
+	serdev_device_close(serdev);
+
+	/* unregisters the input devices, the last possible led_work queuer */
+	pogo_power_off(kb);
+
+	/* flush a led_work queued before the inputs went away */
+	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
+	destroy_workqueue(kb->workq);
 }
 
-static const struct of_device_id pogo_kbd_of_match[] = {
-	{ .compatible = "oneplus,erhai-pogo-keyboard" },
+static int pogo_suspend(struct device *dev)
+{
+	struct pogo_kbd *kb = dev_get_drvdata(dev);
+
+	WRITE_ONCE(kb->suspended, true);
+	pogo_wake_irq_enable(kb, false);
+	cancel_delayed_work_sync(&kb->detect_work);
+	cancel_delayed_work_sync(&kb->hb_work);
+	cancel_work_sync(&kb->plug_work);
+	cancel_work_sync(&kb->led_work);
+	cancel_work_sync(&kb->tp_work);
+	kb->wake_in_progress = false;
+
+	if (kb->connected) {
+		pogo_set_sleep(kb, true);
+	} else {
+		/*
+		 * No keyboard: do not keep an absent MCU powered across the
+		 * sleep.  The probe never runs while suspended (detect_work is
+		 * cancelled above), so the rail used to stay high for the whole
+		 * night with nothing attached to it; drop it here and let
+		 * pogo_resume()'s detect_work power it back up (120 ms) on
+		 * wake.  Nothing can be attached unnoticed: erhai has no
+		 * rail-off detect (gpio96 is low without the rail even when
+		 * clipped), the probe is the only attach detector.
+		 */
+		mutex_lock(&kb->state_lock);
+		kb->powered = false;
+		mutex_unlock(&kb->state_lock);
+		gpiod_set_value_cansleep(kb->power_gpio, 0);
+	}
+
+	return 0;
+}
+
+static int pogo_resume(struct device *dev)
+{
+	struct pogo_kbd *kb = dev_get_drvdata(dev);
+
+	kb->last_rx = jiffies;
+	kb->hb_seen = false;
+	kb->wake_acked = false;
+	pogo_reset_input_state(kb);
+	WRITE_ONCE(kb->suspended, false);
+	if (kb->connected)
+		pogo_queue_plug(kb);
+	queue_delayed_work(kb->workq, &kb->detect_work,
+			      msecs_to_jiffies(POGO_DETECT_DEBOUNCE_MS));
+	queue_delayed_work(kb->workq, &kb->hb_work,
+			      msecs_to_jiffies(POGO_HB_POLL_MS));
+
+	return 0;
+}
+
+static const struct dev_pm_ops pogo_pm_ops = {
+	SET_SYSTEM_SLEEP_PM_OPS(pogo_suspend, pogo_resume)
+};
+
+static const struct of_device_id pogo_of_match[] = {
+	{ .compatible = "oneplus,caihong-pogo-keyboard", .data = &pogo_caihong_hw },
+	{ .compatible = "oneplus,erhai-pogo-keyboard", .data = &pogo_erhai_hw },
+	{ .compatible = "oneplus,iceland-pogo-keyboard", .data = &pogo_iceland_hw },
 	{ }
 };
-MODULE_DEVICE_TABLE(of, pogo_kbd_of_match);
+MODULE_DEVICE_TABLE(of, pogo_of_match);
 
-static struct serdev_device_driver pogo_kbd_driver = {
-	.probe = pogo_kbd_probe,
-	.remove = pogo_kbd_remove,
+static struct serdev_device_driver pogo_driver = {
+	.probe = pogo_probe,
+	.remove = pogo_remove,
 	.driver = {
 		.name = "oneplus-pogo-kbd",
-		.of_match_table = pogo_kbd_of_match,
+		.of_match_table = pogo_of_match,
+		.dev_groups = pogo_groups,
+		.pm = &pogo_pm_ops,
 	},
 };
-module_serdev_device_driver(pogo_kbd_driver);
+module_serdev_device_driver(pogo_driver);
 
-MODULE_DESCRIPTION("OnePlus Pad 3 pogo magnetic keyboard (OWB UART) driver");
+MODULE_DESCRIPTION("OnePlus/OPPO Pad pogo-pin keyboard driver");
 MODULE_LICENSE("GPL");
