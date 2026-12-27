@@ -11,6 +11,7 @@
 #include <linux/of_irq.h>
 #include <linux/phy/phy.h>
 #include <linux/delay.h>
+#include <linux/workqueue.h>
 #include <linux/string_choices.h>
 #include <drm/display/drm_dp_aux_bus.h>
 #include <drm/display/drm_hdmi_audio_helper.h>
@@ -102,6 +103,8 @@ static int msm_dp_add_native_panel_mode(struct drm_connector *connector)
  */
 #define DP_HPD_EDID_RETRIES	15
 #define DP_HPD_EDID_RETRY_MS	150
+#define DP_HPD_PLUG_RETRY_MS	300
+#define DP_HPD_PLUG_RETRY_MAX	10
 
 #define HPD_STRING_SIZE 30
 
@@ -135,6 +138,14 @@ struct msm_dp_display_private {
 	 * MDSS power domain, its parent) awake for the rest of the boot.
 	 */
 	bool plug_ref;
+	/*
+	 * erhai: Type-C HPD can stay high while AUX is briefly dark during the
+	 * dock USB2 re-attach. If the first sink-caps read still fails, retry
+	 * the plug path after the hub is back instead of waiting for a fresh
+	 * HPD edge that never comes.
+	 */
+	struct delayed_work hpd_retry_work;
+	unsigned int hpd_retry_count;
 
 	struct drm_device *drm_dev;
 
@@ -535,8 +546,33 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	dp->plugged = true;
 
+	if (ret && !dp->msm_dp_display.is_edp &&
+	    dp->hpd_retry_count < DP_HPD_PLUG_RETRY_MAX) {
+		dp->hpd_retry_count++;
+		mod_delayed_work(system_wq, &dp->hpd_retry_work,
+				 msecs_to_jiffies(DP_HPD_PLUG_RETRY_MS));
+	} else if (!ret) {
+		dp->hpd_retry_count = 0;
+	}
+
 	return ret;
 };
+
+static void msm_dp_hpd_retry_work(struct work_struct *work)
+{
+	struct msm_dp_display_private *dp =
+		container_of(to_delayed_work(work),
+			     struct msm_dp_display_private, hpd_retry_work);
+	struct drm_connector *connector = dp->msm_dp_display.connector;
+	int ret;
+
+	if (!dp->plug_ref)
+		return;
+
+	ret = msm_dp_hpd_plug_handle(dp);
+	if (!ret && connector && dp->drm_dev)
+		drm_kms_helper_connector_hotplug_event(connector);
+}
 
 static void msm_dp_display_handle_plugged_change(struct msm_dp *msm_dp_display,
 		bool plugged)
@@ -557,6 +593,9 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
 	dp->panel->video_test = false;
+
+	cancel_delayed_work(&dp->hpd_retry_work);
+	dp->hpd_retry_count = 0;
 
 	msm_dp_aux_enable_xfers(dp->aux, false);
 
@@ -1068,22 +1107,44 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 
 	ret = msm_dp_aux_is_link_connected(priv->aux);
 	DRM_DEBUG_DP("aux link status: %x\n", ret);
-	if (!priv->plugged && !ret) {
+	if (!priv->plugged && !priv->plug_ref && !ret) {
 		DRM_DEBUG_DP("aux not connected\n");
 		priv->plugged = false;
 		goto end;
 	}
 
-	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
+	/*
+	 * erhai: detect() is also invoked right after Type-C HPD, while the
+	 * dock USB2 hub is re-attaching and AUX is briefly unreadable. A
+	 * single failed DPCD read used to clear @plugged and, because the
+	 * bridge connector feeds detect status back through hpd_notify(),
+	 * synthesize an unplug. Type-C HPD stays high, so no fresh plug
+	 * follows and the monitor stays dark. Retry like the plug path, and
+	 * if the plug session is still active keep the sink connected.
+	 */
+	{
+		int tries = 0;
+
+		do {
+			ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
+			if (!ret)
+				ret = drm_dp_read_desc(priv->aux, &desc,
+						       drm_dp_is_branch(dpcd));
+			if (!ret)
+				break;
+			if (priv->msm_dp_display.is_edp ||
+			    tries++ >= DP_HPD_EDID_RETRIES)
+				break;
+			msleep(DP_HPD_EDID_RETRY_MS);
+		} while (true);
+	}
 	if (ret) {
 		DRM_DEBUG_DP("failed to read caps\n");
-		priv->plugged = false;
-		goto end;
-	}
-
-	ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
-	if (ret) {
-		DRM_DEBUG_DP("failed to read desc\n");
+		if (priv->plug_ref) {
+			priv->plugged = true;
+			status = connector_status_connected;
+			goto end;
+		}
 		priv->plugged = false;
 		goto end;
 	}
@@ -1382,6 +1443,7 @@ static int msm_dp_display_probe(struct platform_device *pdev)
 	dp->hpd_isr_status = 0;
 
 	mutex_init(&dp->plugged_lock);
+	INIT_DELAYED_WORK(&dp->hpd_retry_work, msm_dp_hpd_retry_work);
 
 	rc = msm_dp_display_get_io(dp);
 	if (rc)
@@ -1431,6 +1493,7 @@ static void msm_dp_display_remove(struct platform_device *pdev)
 {
 	struct msm_dp_display_private *dp = dev_get_dp_display_private(&pdev->dev);
 
+	cancel_delayed_work_sync(&dp->hpd_retry_work);
 	component_del(&pdev->dev, &msm_dp_display_comp_ops);
 	msm_dp_display_deinit_sub_modules(dp);
 	platform_set_drvdata(pdev, NULL);
@@ -1724,7 +1787,15 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 		if (hpd_link_status == ISR_HPD_REPLUG_COUNT) {
 			msm_dp_hpd_unplug_handle(dp);
 			msm_dp_hpd_plug_handle(dp);
-		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT) {
+		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT &&
+			   dp->plugged) {
+			/*
+			 * erhai: Type-C reports HPD high independently of the
+			 * controller HPD state bits. Treat an IRQ-looking
+			 * status as a real plug until the sink is marked
+			 * present, otherwise the first reconnect never runs
+			 * the plug path.
+			 */
 			msm_dp_irq_hpd_handle(dp);
 		} else {
 			msm_dp_hpd_plug_handle(dp);
