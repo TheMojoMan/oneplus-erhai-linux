@@ -708,6 +708,8 @@ static void erhai_otg_set_role(struct erhai_otg *otg, enum usb_role role)
 
 extern bool erhai_dwc3_host_active(void);
 extern bool erhai_ucsi_usb_host_role_live(void);
+extern void erhai_usb_session_bump(void);
+extern unsigned int erhai_usb_session_generation(void);
 
 /*
  * erhai: a UCSI-owned host session is "live" only while UCSI itself reports a
@@ -759,6 +761,7 @@ MODULE_PARM_DESC(erhai_detach_recheck_ticks,
 static void erhai_otg_vbus_apply(struct erhai_otg *otg, bool on, bool force)
 {
 	int ret;
+	unsigned int session_gen = 0;
 
 	if (!on && !force && erhai_detach_gate_enable &&
 	    erhai_otg_host_session_live()) {
@@ -808,6 +811,11 @@ static void erhai_otg_vbus_apply(struct erhai_otg *otg, bool on, bool force)
 		return;
 	}
 
+	if (on)
+		erhai_usb_session_bump();
+	else
+		session_gen = erhai_usb_session_generation();
+
 	/*
 	 * On enable: bring the data-role to host FIRST (xhci up and ready), then
 	 * mirror the vendor's order -- boost current limit, then regulator
@@ -843,6 +851,13 @@ static void erhai_otg_vbus_apply(struct erhai_otg *otg, bool on, bool force)
 
 	if (!on) {
 		msleep(500);
+		if (session_gen != erhai_usb_session_generation()) {
+			dev_info(otg->dev,
+				 "otg: detach: newer USB session arrived, keeping host role\n");
+			otg->vbus_on = false;
+			mutex_unlock(&otg->vbus_lock);
+			return;
+		}
 		dev_info(otg->dev, "otg: detach: data-role device\n");
 		erhai_otg_set_role(otg, USB_ROLE_DEVICE);
 		msleep(200);

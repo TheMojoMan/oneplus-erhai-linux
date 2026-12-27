@@ -610,6 +610,10 @@ void dwc3_drd_exit(struct dwc3 *dwc)
 	switch (dwc->current_dr_role) {
 	case DWC3_GCTL_PRTCAP_HOST:
 		dwc3_host_exit(dwc);
+		if (dwc->xhci) {
+			platform_device_unregister(dwc->xhci);
+			dwc->xhci = NULL;
+		}
 		break;
 	case DWC3_GCTL_PRTCAP_DEVICE:
 		dwc3_gadget_exit(dwc);

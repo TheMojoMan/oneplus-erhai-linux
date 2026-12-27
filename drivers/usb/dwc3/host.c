@@ -13,6 +13,7 @@
 #include <linux/usb.h>
 #include <linux/usb/hcd.h>
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 
 #include "../host/xhci.h"
 #include "../host/xhci-plat.h"
@@ -252,10 +253,8 @@ bool qmp_combo_dp_active(void);
 
 void dwc3_host_exit(struct dwc3 *dwc)
 {
-	if (dwc->sys_wakeup)
-		device_init_wakeup(&dwc->xhci->dev, false);
-
-	dwc3_enable_susphy(dwc, true);
+	if (!dwc->xhci)
+		return;
 
 	/*
 	 * erhai: wait for the DP side of the shared QMP combo PHY to be
@@ -264,13 +263,27 @@ void dwc3_host_exit(struct dwc3 *dwc)
 	 * while DP still streams through the shared PHY left the dwc3 island
 	 * half-dead (GHWPARAMS0 alive, FIFO reads 0) and the following device
 	 * entry never recovered (island race, #21-#39 saga).
+	 *
+	 * If DP is still active after the wait, refuse the teardown. The
+	 * caller must keep the host role and retry later.
 	 */
 	if (dwc->usb3_generic_phy[0] && !IS_ERR(dwc->usb3_generic_phy[0])) {
 		unsigned long deadline = jiffies + msecs_to_jiffies(5000);
 
 		while (qmp_combo_dp_active() && time_before(jiffies, deadline))
 			msleep(50);
+
+		if (qmp_combo_dp_active()) {
+			dev_err(dwc->dev,
+				"erhai hexit: refusing xHCI teardown while DP is active\n");
+			return;
+		}
 	}
+
+	if (dwc->sys_wakeup)
+		device_init_wakeup(&dwc->xhci->dev, false);
+
+	dwc3_enable_susphy(dwc, true);
 
 	dev_info(dwc->dev, "erhai hexit: pre-unreg GHWPARAMS0=%#x\n",
 		 dwc3_readl(dwc, DWC3_GHWPARAMS0));

@@ -4997,11 +4997,14 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	usb_del_gadget(dwc->gadget);
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
+	dwc->gadget = NULL;
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,
 			  dwc->bounce_addr);
 	kfree(dwc->setup_buf);
+	dwc->setup_buf = NULL;
 	dma_free_coherent(dwc->sysdev, sizeof(*dwc->ep0_trb) * 2,
 			  dwc->ep0_trb, dwc->ep0_trb_addr);
+	dwc->ep0_trb = NULL;
 }
 EXPORT_SYMBOL_GPL(dwc3_gadget_exit);
 

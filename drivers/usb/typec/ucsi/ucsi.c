@@ -1343,6 +1343,8 @@ bool erhai_ucsi_usb_host_role_live(void)
 }
 EXPORT_SYMBOL_GPL(erhai_ucsi_usb_host_role_live);
 
+extern void erhai_usb_session_bump(void);
+
 static void ucsi_partner_change(struct ucsi_connector *con)
 {
 	enum usb_role u_role = USB_ROLE_NONE;
@@ -1395,6 +1397,8 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 		 con->num, u_role);
 
 	WRITE_ONCE(erhai_ucsi_usb_host_role, u_role == USB_ROLE_HOST);
+	if (u_role == USB_ROLE_HOST)
+		erhai_usb_session_bump();
 	ret = usb_role_switch_set_role(con->usb_role_sw, u_role);
 	if (ret)
 		dev_err(con->ucsi->dev, "con:%d: failed to set usb role:%d\n",

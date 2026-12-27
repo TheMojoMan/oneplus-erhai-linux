@@ -64,7 +64,7 @@ module_param(erhai_revive_retries, uint, 0644);
 MODULE_PARM_DESC(erhai_revive_retries,
 		 "max soft-reset retry polls in revive (0 = single attempt)");
 
-bool erhai_dwc3_revive(struct dwc3 *dwc);
+int erhai_dwc3_revive(struct dwc3 *dwc);
 
 static inline bool erhai_island_alive(struct dwc3 *dwc)
 {
@@ -145,15 +145,15 @@ static void erhai_dwc3_phy_cycle(struct dwc3 *dwc)
 	dev_info(dwc->dev, "erhai revive: phy0 reinit ret=%d\n", ret);
 }
 
-bool erhai_dwc3_revive(struct dwc3 *dwc)
+int erhai_dwc3_revive(struct dwc3 *dwc)
 {
 	u32 v;
 	int r;
 
 	if (!erhai_revive_enable || !dwc->regs)
-		return false;
+		return 0;
 	if (erhai_island_alive(dwc))
-		return false;
+		return 0;
 
 	dev_err(dwc->dev, "erhai revive: island dead (GHWPARAMS0=%#x FIFO0=%#x)\n",
 		dwc3_readl(dwc, DWC3_GHWPARAMS0),
@@ -213,14 +213,16 @@ bool erhai_dwc3_revive(struct dwc3 *dwc)
 	}
 
 	v = dwc3_readl(dwc, DWC3_GHWPARAMS0);
-	if (v && erhai_island_alive(dwc) && !r)
+	if (v && erhai_island_alive(dwc) && !r) {
 		dev_info(dwc->dev,
 			 "erhai revive: SUCCESS GHWPARAMS0=%#x soft_reset=0\n",
 			 v);
-	else
-		dev_err(dwc->dev,
-			"erhai revive: INCOMPLETE GHWPARAMS0=%#x soft_reset=%d\n",
-			v, r);
+		return 0;
+	}
 
-	return true;
+	dev_err(dwc->dev,
+		"erhai revive: INCOMPLETE GHWPARAMS0=%#x soft_reset=%d\n",
+		v, r);
+
+	return -EIO;
 }
