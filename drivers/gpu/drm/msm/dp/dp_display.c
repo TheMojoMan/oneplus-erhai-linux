@@ -767,10 +767,27 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 	if (rc) {
 		DRM_ERROR("Failed link training (rc=%d)\n", rc);
 		// TODO: schedule drm_connector_set_link_status_property()
+		/*
+		 * atomic_enable() leaves power_on false on this path, so
+		 * atomic_disable()/disable() never tear the PHY back down.
+		 * Leaving it powered keeps dp_powered_on set and makes the
+		 * next phy_power_on a no-op, so a later DP-only mux switch
+		 * cannot restart the link PLL.
+		 */
+		if (!msm_dp_display->power_on) {
+			msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+			msm_dp_display_host_phy_exit(dp);
+		}
 		return rc;
 	}
 
-	return msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+	rc = msm_dp_ctrl_prepare_stream_on(dp->ctrl, dp->panel, force_link_train);
+	if (rc && !msm_dp_display->power_on) {
+		msm_dp_ctrl_off_link(dp->ctrl, dp->panel);
+		msm_dp_display_host_phy_exit(dp);
+	}
+
+	return rc;
 }
 
 static int msm_dp_display_enable(struct msm_dp_display_private *dp,

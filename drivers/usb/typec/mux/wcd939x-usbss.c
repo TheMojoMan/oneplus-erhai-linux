@@ -268,9 +268,10 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
 		enable_usb = true;
 	} else if (usbss->svid) {
 		switch (usbss->mode) {
-		/* DP Only */
+		/* Four-lane DP still uses USB2 D+/D- for the dock hub. */
 		case TYPEC_DP_STATE_C:
 		case TYPEC_DP_STATE_E:
+			enable_usb = true;
 			enable_dp = true;
 			break;
 
