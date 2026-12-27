@@ -910,6 +910,38 @@ int usb_hub_set_port_power(struct usb_device *hdev, struct usb_hub *hub,
 }
 
 /**
+ * usb_hub_port_set_power - power a hub port on or off
+ * @hdev: USB device belonging to the hub
+ * @port1: port index
+ * @on: true to power the port, false to power it off
+ *
+ * Locks @hdev, looks up the hub, and updates both the port feature and
+ * hub->power_bits so a later hub_power_on() does not undo the change.
+ *
+ * Return: 0 if successful. A negative error code otherwise.
+ */
+int usb_hub_port_set_power(struct usb_device *hdev, int port1, bool on)
+{
+	struct usb_hub *hub;
+	int ret;
+
+	if (!hdev)
+		return -ENODEV;
+
+	usb_lock_device(hdev);
+	hub = usb_hub_to_struct_hub(hdev);
+	if (!hub || port1 < 1 || port1 > hdev->maxchild) {
+		usb_unlock_device(hdev);
+		return -ENODEV;
+	}
+
+	ret = usb_hub_set_port_power(hdev, hub, port1, on);
+	usb_unlock_device(hdev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(usb_hub_port_set_power);
+
+/**
  * usb_hub_clear_tt_buffer - clear control/bulk TT state in high speed hub
  * @urb: an URB associated with the failed or incomplete split transaction
  *

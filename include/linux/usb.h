@@ -765,6 +765,7 @@ extern struct usb_device *usb_get_dev(struct usb_device *dev);
 extern void usb_put_dev(struct usb_device *dev);
 extern struct usb_device *usb_hub_find_child(struct usb_device *hdev,
 	int port1);
+extern int usb_hub_port_set_power(struct usb_device *hdev, int port1, bool on);
 
 /**
  * usb_hub_for_each_child - iterate over all child devices on the hub
