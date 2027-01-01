@@ -9,6 +9,7 @@
 #include <linux/types.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_domain.h>
+#include <linux/spinlock.h>
 #include <media/v4l2-device.h>
 
 #include "iris_hfi_common.h"
@@ -131,9 +132,21 @@ struct iris_core {
 	struct platform_inst_fw_cap		inst_fw_caps_dec[INST_FW_CAP_MAX];
 	struct platform_inst_fw_cap		inst_fw_caps_enc[INST_FW_CAP_MAX];
 	struct dma_iova_state			*iova_state;
+	/* streaming activity accounting for the decoder/encoder sysfs metrics */
+	spinlock_t				busy_lock;
+	unsigned int				busy_streams[2];
+	u64					busy_start_ns[2];
+	u64					busy_total_ns[2];
+	u64					busy_sample_ns[2];
+	u64					busy_sample_busy_ns[2];
+	bool					busy_sysfs_created;
 };
+
+extern const struct attribute_group iris_busy_group;
 
 int iris_core_init(struct iris_core *core);
 void iris_core_deinit(struct iris_core *core);
+void iris_busy_update(struct iris_core *core, enum domain_type domain,
+		      bool streaming);
 
 #endif
