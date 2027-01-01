@@ -766,6 +766,7 @@ void msm_devfreq_active(struct msm_gpu *gpu);
 void msm_devfreq_idle(struct msm_gpu *gpu);
 
 int msm_gpu_get_busy_percent(struct msm_gpu *gpu, unsigned int *percent);
+int msm_gpu_get_core_frequency(struct msm_gpu *gpu, u64 *hz);
 
 int msm_gpu_hw_init(struct msm_gpu *gpu);
 

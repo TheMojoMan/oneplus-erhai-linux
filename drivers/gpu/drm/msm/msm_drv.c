@@ -8,8 +8,11 @@
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
+#include <linux/hwmon.h>
+#include <linux/mm.h>
 #include <linux/of_address.h>
 #include <linux/sysfs.h>
+#include <linux/thermal.h>
 #include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
@@ -85,15 +88,176 @@ static ssize_t gpu_busy_percent_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(gpu_busy_percent);
 
+static ssize_t mem_info_vram_used_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct msm_drm_private *priv = dev_get_drvdata(dev);
+	s64 used = atomic64_read(&priv->total_mem);
+
+	return sysfs_emit(buf, "%llu\n", (u64)max_t(s64, used, 0));
+}
+static DEVICE_ATTR_RO(mem_info_vram_used);
+
+static ssize_t mem_info_vram_total_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	u64 total = (u64)totalram_pages() << PAGE_SHIFT;
+
+	return sysfs_emit(buf, "%llu\n", total);
+}
+static DEVICE_ATTR_RO(mem_info_vram_total);
+
+static struct attribute *msm_gpu_sysfs_attrs[] = {
+	&dev_attr_gpu_busy_percent.attr,
+	&dev_attr_mem_info_vram_used.attr,
+	&dev_attr_mem_info_vram_total.attr,
+	NULL
+};
+
+static const struct attribute_group msm_gpu_sysfs_group = {
+	.attrs = msm_gpu_sysfs_attrs,
+};
+
+#if IS_ENABLED(CONFIG_HWMON)
+static int msm_gpu_read_temp(long *val)
+{
+	int max_temp = 0;
+	bool found = false;
+	int i;
+
+	/* GPU thermal zones: gpuss0..7-thermal (or gpuss-0..7-thermal) */
+	for (i = 0; i < 8; i++) {
+		struct thermal_zone_device *tz;
+		char name[24];
+		int temp, ret;
+
+		snprintf(name, sizeof(name), "gpuss%d-thermal", i);
+		tz = thermal_zone_get_zone_by_name(name);
+		if (IS_ERR(tz)) {
+			snprintf(name, sizeof(name), "gpuss-%d-thermal", i);
+			tz = thermal_zone_get_zone_by_name(name);
+		}
+		if (IS_ERR(tz))
+			continue;
+
+		ret = thermal_zone_get_temp(tz, &temp);
+		if (ret)
+			continue;
+
+		if (!found || temp > max_temp)
+			max_temp = temp;
+		found = true;
+	}
+
+	if (!found)
+		return -ENODATA;
+
+	*val = max_temp;
+	return 0;
+}
+
+static int msm_gpu_hwmon_read(struct device *dev,
+		enum hwmon_sensor_types type, u32 attr, int channel,
+		long *val)
+{
+	if (type == hwmon_temp && attr == hwmon_temp_input)
+		return msm_gpu_read_temp(val);
+
+	return -EOPNOTSUPP;
+}
+
+static const struct hwmon_ops msm_gpu_hwmon_ops = {
+	.visible = 0444,
+	.read = msm_gpu_hwmon_read,
+};
+
+static const struct hwmon_channel_info * const msm_gpu_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	NULL
+};
+
+static const struct hwmon_chip_info msm_gpu_chip_info = {
+	.ops = &msm_gpu_hwmon_ops,
+	.info = msm_gpu_hwmon_info,
+};
+
+static ssize_t freq1_input_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct msm_drm_private *priv = dev_get_drvdata(dev);
+	u64 hz;
+	int ret;
+
+	if (!priv->gpu)
+		return -ENODATA;
+
+	ret = msm_gpu_get_core_frequency(priv->gpu, &hz);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%llu\n", hz);
+}
+static DEVICE_ATTR_RO(freq1_input);
+
+static struct attribute *msm_gpu_hwmon_attrs[] = {
+	&dev_attr_freq1_input.attr,
+	NULL
+};
+
+static const struct attribute_group msm_gpu_hwmon_group = {
+	.attrs = msm_gpu_hwmon_attrs,
+};
+
+static const struct attribute_group *msm_gpu_hwmon_groups[] = {
+	&msm_gpu_hwmon_group,
+	NULL
+};
+
+static void msm_gpu_hwmon_register(struct device *dev,
+		struct msm_drm_private *priv)
+{
+	struct device *hwmon;
+
+	hwmon = hwmon_device_register_with_info(dev, "adreno", priv,
+						&msm_gpu_chip_info,
+						msm_gpu_hwmon_groups);
+	if (IS_ERR(hwmon)) {
+		dev_warn(dev, "failed to register GPU hwmon: %ld\n",
+			 PTR_ERR(hwmon));
+		return;
+	}
+
+	priv->gpu_hwmon = hwmon;
+}
+
+static void msm_gpu_hwmon_unregister(struct msm_drm_private *priv)
+{
+	if (priv->gpu_hwmon) {
+		hwmon_device_unregister(priv->gpu_hwmon);
+		priv->gpu_hwmon = NULL;
+	}
+}
+#else
+static void msm_gpu_hwmon_register(struct device *dev,
+		struct msm_drm_private *priv)
+{
+}
+
+static void msm_gpu_hwmon_unregister(struct msm_drm_private *priv)
+{
+}
+#endif
+
 static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_ops)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct drm_device *ddev = priv->dev;
 
-	if (priv->gpu_busy_percent_created) {
-		device_remove_file(dev, &dev_attr_gpu_busy_percent);
-		priv->gpu_busy_percent_created = false;
+	msm_gpu_hwmon_unregister(priv);
+	if (priv->gpu_sysfs_created) {
+		device_remove_group(dev, &msm_gpu_sysfs_group);
+		priv->gpu_sysfs_created = false;
 	}
 
 	/*
@@ -196,12 +360,14 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 		goto err_msm_uninit;
 
 	if (priv->gpu_pdev) {
-		ret = device_create_file(dev, &dev_attr_gpu_busy_percent);
+		ret = device_add_group(dev, &msm_gpu_sysfs_group);
 		if (ret)
-			dev_warn(dev, "failed to create gpu_busy_percent: %d\n",
+			dev_warn(dev, "failed to create GPU sysfs files: %d\n",
 				 ret);
 		else
-			priv->gpu_busy_percent_created = true;
+			priv->gpu_sysfs_created = true;
+
+		msm_gpu_hwmon_register(dev, priv);
 	}
 
 	ret = msm_debugfs_late_init(ddev);
