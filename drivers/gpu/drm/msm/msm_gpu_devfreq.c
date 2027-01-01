@@ -282,6 +282,28 @@ int msm_gpu_get_busy_percent(struct msm_gpu *gpu, unsigned int *percent)
 	return 0;
 }
 
+int msm_gpu_get_core_frequency(struct msm_gpu *gpu, u64 *hz)
+{
+	struct msm_gpu_devfreq *df = &gpu->devfreq;
+	unsigned long freq;
+
+	if (has_devfreq(gpu)) {
+		mutex_lock(&df->lock);
+		freq = get_freq(gpu);
+		mutex_unlock(&df->lock);
+	} else if (gpu->core_clk) {
+		freq = clk_get_rate(gpu->core_clk);
+	} else {
+		return -ENODATA;
+	}
+
+	if (!freq)
+		return -ENODATA;
+
+	*hz = freq;
+	return 0;
+}
+
 static void msm_devfreq_boost_work(struct kthread_work *work)
 {
 	struct msm_gpu_devfreq *df = container_of(work,
