@@ -6,15 +6,14 @@
 #
 # Environment:
 #   KERNEL_REPO   git URL of the kernel source   (default: the erhai kernel repo)
-#   BRANCH        branch to build                (default: erhai/7.3.4, or $1)
+#   BRANCH        branch to build                (default: current branch, or $1)
 #   KERNEL_DIR    where to clone/build           (default: this tree)
 #   PKG_SUFFIX    appended to CONFIG_LOCALVERSION and the package/tar names
 #   JOBS          make -j                        (default: nproc)
 #   NO_PULL=1     build the tree as it stands, no fetch/reset (local iteration)
 #
 # The .deb ships /boot/vmlinuz-<release>, /boot/dtb-<release> and the modules;
-# its postinst turns those into a UKI with ukify and installs it on the ESP --
-# that is the whole boot story here, rEFInd picks the .efi up from EFI/ubuntu.
+# its postinst turns those into a UKI with ukify for rEFInd to find in /boot.
 
 set -euo pipefail
 
@@ -22,7 +21,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
 KERNEL_REPO="${KERNEL_REPO:-https://github.com/themojoman/oneplus-erhai-linux.git}"
-BRANCH="${BRANCH:-${1:-erhai/7.3.4}}"
+BRANCH="${BRANCH:-${1:-$(git branch --show-current)}}"
 KERNEL_DIR="${KERNEL_DIR:-$HERE}"
 DEFCONFIG="erhai_defconfig"
 DTB="erhai.dtb"
@@ -115,8 +114,7 @@ build_kernel() {
 
 # ----------------------------------------------------------------- package ---
 # Debian revision: the kernelrelease stays frozen per LINE (stable vermagic,
-# module paths and UKI name) -- this branch is the 7.3.4 line,
-# 7.3.4-sm8750-themojoman. The archive branches still carry their old frozen
+# module paths and UKI name). The archive branches still carry their old frozen
 # strings: 7.3-rc5 freezes 7.3.0-rc5-sm8750-themojoman (tag v7.3-rc5),
 # 7.3-rc4 freezes 7.3.0-rc4-sm8750-themojoman, linux-7.3 freezes
 # 7.3.0-rc2-sm8750-themojoman and linux-7.2 freezes 7.2.0-sm8750-themojoman --
@@ -182,8 +180,9 @@ next_deb_rev() {
 build_deb() {
 	PKG_NAME="oneplus-erhai-linux-${short_version}"
 	PKG_DIR="$HERE/${PKG_NAME}${PKG_SUFFIX}"
-	rm -rf "$PKG_DIR"
-	mkdir -p "$PKG_DIR/DEBIAN" "$PKG_DIR/boot"
+	# Never erase a pre-existing directory on a new packaging run.
+	mkdir "$PKG_DIR"
+	mkdir "$PKG_DIR/DEBIAN" "$PKG_DIR/boot"
 
 	DEB_REV="${DEB_REV:-$(next_deb_rev "$PKG_NAME" "$kernel_version_full")}"
 	DEB_VERSION="${kernel_version_full}+b${DEB_REV}"
@@ -204,7 +203,7 @@ Description: Kernel and modules for the OnePlus Pad 3 (erhai, SM8750)
  NT36536 touchscreen, the cameras and the iris3 video codec.
  .
  The postinst builds a Unified Kernel Image from vmlinuz + ${DTB} with ukify
- and installs it into EFI/ubuntu on the ESP, where rEFInd finds it.
+ and installs it into /boot, where rEFInd finds it.
 EOF
 
 	install -m755 "$HERE/postinst" "$PKG_DIR/DEBIAN/postinst"
@@ -220,13 +219,18 @@ EOF
 		"$PKG_DIR/lib/modules/${kernel_version_full}/source"
 
 	find "$PKG_DIR" -type d -exec chmod 755 {} +
+	(
+		cd "$PKG_DIR"
+		find . -path ./DEBIAN -prune -o -type f -print0 |
+			sed -z 's|^\./||' | LC_ALL=C sort -z | xargs -0 -r md5sum > DEBIAN/md5sums
+	)
 	dpkg-deb --build --root-owner-group "$PKG_DIR" \
 		"$HERE/${PKG_NAME}_${DEB_VERSION}_arm64.deb"
 
 	# The unpacked staging tree is root-owned (modules_install) and huge;
 	# only the .deb matters after the build, so remove the tree right away
 	# (it must never leak into e.g. the PPA suites or git status).
-	rm -rf "$PKG_DIR"
+	find "$PKG_DIR" -depth \( -type f -o -type l -o -type d -empty \) -delete
 
 	echo "built ${PKG_NAME}_${DEB_VERSION}_arm64.deb (kernelrelease ${kernel_version_full})"
 }
