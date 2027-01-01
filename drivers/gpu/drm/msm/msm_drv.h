@@ -82,6 +82,9 @@ struct msm_drm_private {
 	/* when we have more than one 'msm_gpu' these need to be an array: */
 	struct msm_gpu *gpu;
 
+	/* whether /sys/.../gpu_busy_percent was created on this device */
+	bool gpu_busy_percent_created;
+
 	/* gpu is only set on open(), but we need this info earlier */
 	bool is_a2xx;
 	bool has_cached_coherent;

@@ -91,6 +91,7 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 	df->time = time;
 
 	if (df->suspended) {
+		df->busy_percent = 0;
 		mutex_unlock(&df->lock);
 		status->busy_time = 0;
 		return 0;
@@ -100,14 +101,20 @@ static int msm_devfreq_get_dev_status(struct device *dev,
 	busy_time = busy_cycles - df->busy_cycles;
 	df->busy_cycles = busy_cycles;
 
-	mutex_unlock(&df->lock);
-
 	busy_time *= USEC_PER_SEC;
 	busy_time = div64_ul(busy_time, sample_rate);
 	if (WARN_ON(busy_time > ~0LU))
 		busy_time = ~0LU;
 
 	status->busy_time = busy_time;
+
+	if (status->total_time)
+		df->busy_percent = min_t(u64, 100,
+			div64_u64((u64)busy_time * 100, status->total_time));
+	else
+		df->busy_percent = 0;
+
+	mutex_unlock(&df->lock);
 
 	return 0;
 }
@@ -237,6 +244,7 @@ void msm_devfreq_resume(struct msm_gpu *gpu)
 	df->busy_cycles = gpu->funcs->gpu_busy(gpu, &sample_rate);
 	df->time = ktime_get();
 	df->suspended = false;
+	df->busy_percent = 0;
 	mutex_unlock(&df->lock);
 
 	devfreq_resume_device(df->devfreq);
@@ -251,12 +259,27 @@ void msm_devfreq_suspend(struct msm_gpu *gpu)
 
 	mutex_lock(&df->lock);
 	df->suspended = true;
+	df->busy_percent = 0;
 	mutex_unlock(&df->lock);
 
 	devfreq_suspend_device(df->devfreq);
 
 	cancel_idle_work(df);
 	cancel_boost_work(df);
+}
+
+int msm_gpu_get_busy_percent(struct msm_gpu *gpu, unsigned int *percent)
+{
+	struct msm_gpu_devfreq *df = &gpu->devfreq;
+
+	if (!has_devfreq(gpu))
+		return -ENODATA;
+
+	mutex_lock(&df->lock);
+	*percent = df->busy_percent;
+	mutex_unlock(&df->lock);
+
+	return 0;
 }
 
 static void msm_devfreq_boost_work(struct kthread_work *work)
