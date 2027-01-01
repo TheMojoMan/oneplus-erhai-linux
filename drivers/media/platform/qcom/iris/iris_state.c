@@ -47,6 +47,9 @@ static bool iris_allow_inst_state_change(struct iris_inst *inst,
 int iris_inst_change_state(struct iris_inst *inst,
 			   enum iris_inst_state request_state)
 {
+	bool was_streaming = inst->state == IRIS_INST_STREAMING;
+	bool will_be_streaming = request_state == IRIS_INST_STREAMING;
+
 	if (inst->state == IRIS_INST_ERROR)
 		return 0;
 
@@ -62,6 +65,8 @@ int iris_inst_change_state(struct iris_inst *inst,
 change_state:
 	dev_dbg(inst->core->dev, "state changed from %x to %x\n",
 		inst->state, request_state);
+	if (was_streaming != will_be_streaming)
+		iris_busy_update(inst->core, inst->domain, will_be_streaming);
 	inst->state = request_state;
 
 	return 0;

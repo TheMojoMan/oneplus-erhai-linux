@@ -252,6 +252,11 @@ static void iris_remove(struct platform_device *pdev)
 	if (!core)
 		return;
 
+	if (core->busy_sysfs_created) {
+		device_remove_group(&pdev->dev, &iris_busy_group);
+		core->busy_sysfs_created = false;
+	}
+
 	cancel_delayed_work_sync(&core->sys_error_handler);
 
 	iris_core_deinit(core);
@@ -290,6 +295,7 @@ static int iris_probe(struct platform_device *pdev)
 
 	core->state = IRIS_CORE_DEINIT;
 	mutex_init(&core->lock);
+	spin_lock_init(&core->busy_lock);
 	mutex_init(&core->surface_fence_lock);
 	INIT_LIST_HEAD(&core->surface_fences);
 	init_completion(&core->core_init_done);
@@ -365,6 +371,12 @@ static int iris_probe(struct platform_device *pdev)
 	ret = devm_pm_runtime_enable(core->dev);
 	if (ret)
 		goto err_vdev_unreg_enc;
+
+	ret = device_add_group(&pdev->dev, &iris_busy_group);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to add busy sysfs files: %d\n", ret);
+	else
+		core->busy_sysfs_created = true;
 
 	return 0;
 
