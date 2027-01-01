@@ -9,6 +9,7 @@
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
 #include <linux/of_address.h>
+#include <linux/sysfs.h>
 #include <linux/uaccess.h>
 
 #include <drm/drm_drv.h>
@@ -66,11 +67,34 @@ bool msm_gpu_no_components(void)
 	return separate_gpu_kms;
 }
 
+static ssize_t gpu_busy_percent_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct msm_drm_private *priv = dev_get_drvdata(dev);
+	unsigned int percent;
+	int ret;
+
+	if (!priv->gpu)
+		return -ENODATA;
+
+	ret = msm_gpu_get_busy_percent(priv->gpu, &percent);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", percent);
+}
+static DEVICE_ATTR_RO(gpu_busy_percent);
+
 static int msm_drm_uninit(struct device *dev, const struct component_ops *gpu_ops)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct msm_drm_private *priv = platform_get_drvdata(pdev);
 	struct drm_device *ddev = priv->dev;
+
+	if (priv->gpu_busy_percent_created) {
+		device_remove_file(dev, &dev_attr_gpu_busy_percent);
+		priv->gpu_busy_percent_created = false;
+	}
 
 	/*
 	 * Shutdown the hw if we're far enough along where things might be on.
@@ -170,6 +194,15 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 	ret = drm_dev_register(ddev, 0);
 	if (ret)
 		goto err_msm_uninit;
+
+	if (priv->gpu_pdev) {
+		ret = device_create_file(dev, &dev_attr_gpu_busy_percent);
+		if (ret)
+			dev_warn(dev, "failed to create gpu_busy_percent: %d\n",
+				 ret);
+		else
+			priv->gpu_busy_percent_created = true;
+	}
 
 	ret = msm_debugfs_late_init(ddev);
 	if (ret)
